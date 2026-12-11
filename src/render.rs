@@ -1,0 +1,381 @@
+use std::fmt::Write as _;
+
+use chrono::{DateTime, FixedOffset};
+use serde_json::Value;
+
+use crate::anthropic::Model;
+
+const WRAP_OPEN: &str = "<untrusted ";
+const WRAP_CLOSE: &str = "</untrusted>";
+
+pub struct Digest {
+	pub attachment_id: String,
+	pub text: String
+}
+
+pub struct TurnView<'a> {
+	pub ticket: &'a Value,
+	pub history: Option<&'a Value>,
+	pub incidents: Option<&'a Value>,
+	pub digests: &'a [Digest],
+	pub model: Model,
+	pub opus_on: bool
+}
+
+pub fn text(value: &Value, key: &str) -> String {
+	match value.get(key) {
+		Some(Value::String(text)) => text.clone(),
+		Some(Value::Null) | None => String::new(),
+		Some(other) => other.to_string()
+	}
+}
+
+fn or_none(text: String) -> String {
+	if text.is_empty() {
+		"none".to_owned()
+	} else {
+		text
+	}
+}
+
+pub fn unwrap(text: &str) -> &str {
+	let trimmed = text.trim();
+	if let Some(rest) = trimmed.strip_prefix(WRAP_OPEN)
+		&& let Some(start) = rest.find('>')
+		&& let Some(inner) = rest[start + 1..].strip_suffix(WRAP_CLOSE)
+		&& !inner.contains(WRAP_OPEN)
+	{
+		return inner;
+	}
+	trimmed
+}
+
+fn attr(text: &str) -> String {
+	unwrap(text)
+		.chars()
+		.map(|character| match character {
+			'"' => '\'',
+			'<' | '>' | '\n' | '\r' => ' ',
+			other => other
+		})
+		.collect()
+}
+
+pub fn slot(source: &str, text: &str) -> String {
+	if text.is_empty() || text.contains(WRAP_OPEN) {
+		text.to_owned()
+	} else {
+		format!("<untrusted source=\"{source}\">{text}{WRAP_CLOSE}")
+	}
+}
+
+pub fn plain(value: &Value) -> String {
+	let mut out = String::new();
+	write_plain(value, 0, &mut out);
+	out.trim_end().to_owned()
+}
+
+fn write_plain(value: &Value, depth: usize, out: &mut String) {
+	let indent = "  ".repeat(depth);
+	match value {
+		Value::Null => {}
+		Value::String(text) => {
+			let _ = writeln!(out, "{indent}{text}");
+		}
+		Value::Bool(_) | Value::Number(_) => {
+			let _ = writeln!(out, "{indent}{value}");
+		}
+		Value::Array(items) =>
+			for item in items {
+				if item.is_object() || item.is_array() {
+					let _ = writeln!(out, "{indent}-");
+					write_plain(item, depth + 1, out);
+				} else {
+					let _ = writeln!(out, "{indent}- {}", scalar(item));
+				}
+			},
+		Value::Object(map) =>
+			for (key, field) in map {
+				match field {
+					Value::Null => {}
+					Value::Object(_) | Value::Array(_) => {
+						let _ = writeln!(out, "{indent}{key}:");
+						write_plain(field, depth + 1, out);
+					}
+					other => {
+						let _ = writeln!(out, "{indent}{key}: {}", scalar(other));
+					}
+				}
+			},
+	}
+}
+
+fn scalar(value: &Value) -> String {
+	match value {
+		Value::String(text) => text.clone(),
+		Value::Null => String::new(),
+		other => other.to_string()
+	}
+}
+
+fn items<'a>(value: &'a Value, key: &str) -> &'a [Value] {
+	value
+		.get(key)
+		.and_then(Value::as_array)
+		.map_or(&[], Vec::as_slice)
+}
+
+fn time(value: &Value) -> Option<DateTime<FixedOffset>> {
+	value
+		.get("created_at")
+		.and_then(Value::as_str)
+		.and_then(|raw| DateTime::parse_from_rfc3339(raw).ok())
+}
+
+fn author(kind: &str) -> &str {
+	match kind {
+		"contact" => "player",
+		other => other
+	}
+}
+
+pub fn player_name(ticket: &Value) -> String {
+	items(ticket, "messages")
+		.iter()
+		.filter(|message| text(message, "author_kind") == "contact")
+		.map(|message| text(message, "author_name"))
+		.find(|name| !name.is_empty())
+		.unwrap_or_default()
+}
+
+fn issues(ticket: &Value) -> String {
+	items(ticket, "issues")
+		.iter()
+		.map(|issue| {
+			let number = text(issue, "number");
+			let reference = if number.is_empty() {
+				format!("{} draft", attr(&text(issue, "repo")))
+			} else {
+				format!("{}#{number}", attr(&text(issue, "repo")))
+			};
+			format!("{reference} {}", text(issue, "state"))
+		})
+		.collect::<Vec<_>>()
+		.join(", ")
+}
+
+fn messages(ticket: &Value, out: &mut String) {
+	for message in items(ticket, "messages") {
+		let files = items(message, "attachment_ids")
+			.iter()
+			.filter_map(Value::as_str)
+			.collect::<Vec<_>>()
+			.join(",");
+		let files = if files.is_empty() {
+			String::new()
+		} else {
+			format!(" files=\"{files}\"")
+		};
+		let _ = writeln!(
+			out,
+			"<message id=\"{}\" from=\"{}\" at=\"{}\"{files}>{}</message>",
+			text(message, "id"),
+			author(&text(message, "author_kind")),
+			text(message, "created_at"),
+			slot("ticket", &text(message, "content"))
+		);
+	}
+}
+
+fn whispers(ticket: &Value, out: &mut String) {
+	let messages = items(ticket, "messages");
+	for whisper in items(ticket, "whispers") {
+		let at = time(whisper);
+		let after = messages
+			.iter()
+			.rfind(|message| match (time(message), at) {
+				(Some(sent), Some(at)) => sent <= at,
+				_ => false
+			})
+			.map(|message| text(message, "id"))
+			.unwrap_or_default();
+		let role =
+			if whisper.get("maintainer_note").and_then(Value::as_bool) == Some(true) {
+				"maintainer"
+			} else {
+				"staff"
+			};
+		let _ = writeln!(
+			out,
+			"<whisper from=\"{}\" role=\"{role}\" after=\"{after}\" \
+			 at=\"{}\">{}</whisper>",
+			attr(&text(whisper, "author_name")),
+			text(whisper, "created_at"),
+			text(whisper, "content")
+		);
+	}
+}
+
+fn attachments(ticket: &Value, out: &mut String) {
+	for file in items(ticket, "attachments") {
+		let gone = if file.get("gone").and_then(Value::as_bool) == Some(true) {
+			" gone=\"yes\""
+		} else {
+			""
+		};
+		let _ = writeln!(
+			out,
+			"<file id=\"{}\" kind=\"{}\"{gone}>{}</file>",
+			text(file, "id"),
+			text(file, "kind"),
+			slot("ticket", &text(file, "file_name"))
+		);
+	}
+}
+
+fn requests(ticket: &Value) -> String {
+	items(ticket, "requests")
+		.iter()
+		.map(|request| {
+			let declined = if text(request, "status") == "declined" {
+				", declined by the player"
+			} else {
+				""
+			};
+			format!(
+				"{} (asked {}{declined})",
+				text(request, "kind"),
+				text(request, "created_at")
+			)
+		})
+		.collect::<Vec<_>>()
+		.join("\n")
+}
+
+fn history(history: Option<&Value>) -> String {
+	let Some(history) = history else {
+		return String::new();
+	};
+	let past = match history {
+		Value::Array(items) => items.as_slice(),
+		other => items(other, "tickets")
+	};
+	past.iter()
+		.map(|ticket| {
+			let mut line = format!(
+				"#{} {} category={} resolution={} opened={}",
+				text(ticket, "number"),
+				text(ticket, "status"),
+				or_none(text(ticket, "category")),
+				or_none(text(ticket, "resolution")),
+				text(ticket, "created_at")
+			);
+			let subject = text(ticket, "subject");
+			if !subject.is_empty() {
+				let _ = write!(line, ": {}", slot("ticket", &subject));
+			}
+			line
+		})
+		.collect::<Vec<_>>()
+		.join("\n")
+}
+
+fn incident_label(ticket: &Value) -> String {
+	match ticket.get("incident") {
+		Some(incident) if incident.is_object() => attr(&text(incident, "title")),
+		_ => "none".to_owned()
+	}
+}
+
+pub fn turn_message(view: &TurnView<'_>) -> String {
+	let ticket = view.ticket;
+	let solve_check = ticket
+		.get("solve_check")
+		.filter(|check| !check.is_null())
+		.map_or_else(|| "none".to_owned(), |check| or_none(text(check, "choice")));
+	let gathering = if ticket
+		.get("info_gathering_since")
+		.is_some_and(|since| !since.is_null())
+	{
+		"yes"
+	} else {
+		"no"
+	};
+	let escalated = if ticket.get("escalated_at").is_some_and(|at| !at.is_null()) {
+		"yes"
+	} else {
+		"no"
+	};
+	let projects = items(ticket, "project_ids")
+		.iter()
+		.filter_map(Value::as_str)
+		.collect::<Vec<_>>()
+		.join(",");
+	let mut out = String::new();
+	let _ = writeln!(
+		out,
+		"<ticket number=\"{}\" source=\"{}\" language=\"{}\" category=\"{}\" \
+		 projects=\"{projects}\" status=\"{}\" owner=\"{}\" \
+		 solve_check=\"{solve_check}\" info_gathering=\"{gathering}\" incident=\"{}\" \
+		 escalated=\"{escalated}\" issues=\"{}\" model=\"{}\" opus=\"{}\">",
+		text(ticket, "number"),
+		text(ticket, "source"),
+		or_none(attr(&text(ticket, "language"))),
+		or_none(attr(&text(ticket, "category"))),
+		text(ticket, "status"),
+		text(ticket, "owner"),
+		incident_label(ticket),
+		issues(ticket),
+		view.model.tier(),
+		if view.opus_on { "on" } else { "off" }
+	);
+	let _ = writeln!(
+		out,
+		"<player>{}</player>",
+		slot("profile", &player_name(ticket))
+	);
+	if let Some(finding) = ticket
+		.get("audit_finding")
+		.filter(|finding| !finding.is_null())
+	{
+		let _ = writeln!(out, "<audit>{}</audit>", plain(finding));
+	}
+	let _ = writeln!(out, "<notes>{}</notes>", text(ticket, "agent_notes"));
+	let client_info = ticket.get("client_info").map(plain).unwrap_or_default();
+	let _ = writeln!(
+		out,
+		"<client_info>{}</client_info>",
+		slot("ticket", &client_info)
+	);
+	let log_summary = ticket.get("log_summary").map(plain).unwrap_or_default();
+	let _ = writeln!(
+		out,
+		"<log_summary>{}</log_summary>",
+		slot("log", &log_summary)
+	);
+	out.push_str("<attachments>\n");
+	attachments(ticket, &mut out);
+	out.push_str("</attachments>\n");
+	if !view.digests.is_empty() {
+		out.push_str("<log_digests>\n");
+		for digest in view.digests {
+			let _ = writeln!(
+				out,
+				"<digest file=\"{}\">{}</digest>",
+				digest.attachment_id,
+				slot("log", &digest.text)
+			);
+		}
+		out.push_str("</log_digests>\n");
+	}
+	let _ = writeln!(out, "<open_requests>{}</open_requests>", requests(ticket));
+	let _ = writeln!(out, "<history>{}</history>", history(view.history));
+	out.push_str("<messages>\n");
+	messages(ticket, &mut out);
+	out.push_str("</messages>\n<whispers>\n");
+	whispers(ticket, &mut out);
+	out.push_str("</whispers>\n</ticket>\n");
+	let incidents = view.incidents.map(plain).unwrap_or_default();
+	let _ = write!(out, "<active_incidents>{incidents}</active_incidents>");
+	out
+}

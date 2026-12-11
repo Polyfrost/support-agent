@@ -1,0 +1,1067 @@
+use std::{fmt::Write, sync::Arc, time::Duration};
+
+use chrono::{DateTime, FixedOffset};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use tokio::time::{Instant, timeout_at};
+use uuid::Uuid;
+
+use crate::{
+	agent::{Agent, CLASSIFY, DIGEST, MACRO, PROMPT_VERSION},
+	anthropic::{CallError, Message, Model},
+	backend::{CallFailure, ToolError},
+	render::{self, Digest, TurnView},
+	tools::{self, Kind, USE_OPUS}
+};
+
+const TURN_LIMIT: Duration = Duration::from_secs(285);
+const MAX_STEPS: usize = 40;
+const SCREENING_WAIT: Duration = Duration::from_secs(15);
+const OVER_BUDGET_CALLS: u32 = 2;
+const MAIN_MAX_TOKENS: u32 = 16_000;
+const DIGEST_CHUNK: usize = 240_000;
+const HEAD_LINES: u64 = 400;
+const TAIL_LINES: u64 = 400;
+const GREPS: [&str; 4] = ["exception", "caused by", "/error]", "suspected mod"];
+const MACRO_PREVIEW: usize = 600;
+const BUDGET_NOTE: &str =
+	"This turn's reading budget is used up. Stop reading and reply with what you have.";
+const ATTACHMENT_TEXT: &str = "support_agent_attachment_text";
+const MACROS: &str = "support_agent_macros";
+const READ_MACRO: &str = "get_support_agent_macro";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Disposition {
+	Done,
+	RetryAfter(Duration),
+	Failed,
+	Drop
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Outcome {
+	Replied,
+	Noted,
+	Held,
+	Handoff,
+	Ack,
+	Error
+}
+
+impl Outcome {
+	fn as_str(self) -> &'static str {
+		match self {
+			Self::Replied => "replied",
+			Self::Noted => "noted",
+			Self::Held => "held",
+			Self::Handoff => "handoff",
+			Self::Ack => "ack",
+			Self::Error => "error"
+		}
+	}
+}
+
+#[derive(Debug)]
+enum TurnError {
+	Stale,
+	HandedOff,
+	Balance,
+	Failed(String)
+}
+
+#[derive(Debug, Deserialize)]
+struct Budget {
+	#[serde(default)]
+	tokens: u64
+}
+
+#[derive(Debug, Deserialize)]
+struct Started {
+	turn_id: Uuid,
+	key_ref: Option<String>,
+	#[serde(default)]
+	models: Vec<String>,
+	#[serde(default)]
+	pacing_step: u8,
+	budget: Budget
+}
+
+struct Turn<'a> {
+	agent: &'a Agent,
+	ticket_id: Uuid,
+	turn_id: Uuid,
+	key_ref: String,
+	models: Vec<Model>,
+	budget_tokens: u64,
+	used_tokens: u64,
+	over_budget_calls: u32,
+	deadline: Instant,
+	highest: Option<Model>,
+	delivery: Option<String>,
+	wrote: bool,
+	handed: bool,
+	last_request: Option<(Model, Value, Instant)>
+}
+
+fn ends_turn(error: &ToolError) -> bool {
+	error.is(409, "turn_stale")
+		|| error.is(409, "not_agent_owned")
+		|| error.is(409, "closed")
+		|| error.is(409, "paused")
+}
+
+fn read_failure(failure: CallFailure) -> TurnError {
+	match failure {
+		CallFailure::Tool(error) if ends_turn(&error) => TurnError::Stale,
+		other => TurnError::Failed(other.to_string())
+	}
+}
+
+fn items<'a>(value: &'a Value, key: &str) -> &'a [Value] {
+	value
+		.get(key)
+		.and_then(Value::as_array)
+		.map_or(&[], Vec::as_slice)
+}
+
+fn list<'a>(value: &'a Value, key: &str) -> &'a [Value] {
+	match value {
+		Value::Array(items) => items.as_slice(),
+		other => items(other, key)
+	}
+}
+
+fn is_set(value: &Value, key: &str) -> bool {
+	value.get(key).is_some_and(|field| !field.is_null())
+}
+
+fn created(value: &Value) -> Option<DateTime<FixedOffset>> {
+	value
+		.get("created_at")
+		.and_then(Value::as_str)
+		.and_then(|raw| DateTime::parse_from_rfc3339(raw).ok())
+}
+
+fn kind_of(message: &Value) -> &str {
+	message
+		.get("author_kind")
+		.and_then(Value::as_str)
+		.unwrap_or_default()
+}
+
+fn opus_issue_open(notes: &str) -> bool {
+	render::unwrap(notes).lines().any(|line| {
+		let lower = line.to_lowercase();
+		let words: Vec<&str> = lower
+			.split(|character: char| !character.is_alphanumeric())
+			.filter(|word| !word.is_empty())
+			.collect();
+		let Some(at) = words.iter().position(|word| *word == "opus") else {
+			return false;
+		};
+		let declined = words
+			.get(at + 1)
+			.is_some_and(|next| matches!(*next, "no" | "not" | "off" | "never"))
+			|| at
+				.checked_sub(1)
+				.and_then(|before| words.get(before))
+				.is_some_and(|before| *before == "no");
+		words.contains(&"us") && !declined
+	})
+}
+
+fn withheld(value: &Value) -> bool {
+	value.get("withheld").and_then(Value::as_bool) == Some(true)
+}
+
+fn slice_text(value: &Value) -> String {
+	if let Some(text) = ["slice", "text"]
+		.iter()
+		.find_map(|key| value.get(*key).and_then(Value::as_str))
+	{
+		return text.to_owned();
+	}
+	if let Some(lines) = value.get("lines").and_then(Value::as_array) {
+		return lines
+			.iter()
+			.map(|line| match line {
+				Value::String(text) => text.clone(),
+				other => match (
+					other.get("n").or_else(|| other.get("line")),
+					other.get("text")
+				) {
+					(Some(number), Some(Value::String(text))) => {
+						format!("{number}: {text}")
+					}
+					_ => other.to_string()
+				}
+			})
+			.collect::<Vec<_>>()
+			.join("\n");
+	}
+	match value {
+		Value::String(text) => text.clone(),
+		other => other.to_string()
+	}
+}
+
+fn chunks(text: &str, size: usize) -> Vec<String> {
+	let mut parts = Vec::new();
+	let mut current = String::new();
+	for line in text.lines() {
+		if !current.is_empty() && current.len() + line.len() + 1 > size {
+			parts.push(std::mem::take(&mut current));
+		}
+		current.push_str(line);
+		current.push('\n');
+	}
+	if !current.is_empty() {
+		parts.push(current);
+	}
+	parts
+}
+
+fn macro_text(entry: &Value) -> String {
+	["content", "body", "text"]
+		.iter()
+		.find_map(|key| entry.get(*key).and_then(Value::as_str))
+		.map(|text| render::unwrap(text).to_owned())
+		.unwrap_or_default()
+}
+
+fn tool_result(id: &str, content: &str, is_error: bool) -> Value {
+	let mut block =
+		json!({ "type": "tool_result", "tool_use_id": id, "content": content });
+	if is_error {
+		block["is_error"] = json!(true);
+	}
+	block
+}
+
+fn content_text(value: &Value) -> String {
+	match value {
+		Value::String(text) => text.clone(),
+		other => other.to_string()
+	}
+}
+
+impl Turn<'_> {
+	fn haiku(&self) -> bool { self.models.contains(&Model::Haiku) }
+
+	fn opus(&self) -> bool { self.models.contains(&Model::Opus) }
+
+	async fn model(&mut self, model: Model, body: &Value) -> Result<Message, TurnError> {
+		match self
+			.agent
+			.anthropic
+			.create(&self.key_ref, body, self.deadline)
+			.await
+		{
+			Ok(message) => {
+				self.used_tokens += message.usage.prompt();
+				self.highest = self.highest.max(Some(model));
+				self.agent
+					.report_usage(
+						Some(self.turn_id),
+						model,
+						&message.usage,
+						&self.key_ref
+					)
+					.await;
+				if message.stop_reason.as_deref() == Some("refusal") {
+					return Err(TurnError::Failed(format!("{} refused", model.tier())));
+				}
+				Ok(message)
+			}
+			Err(CallError::Balance) => Err(TurnError::Balance),
+			Err(error) => Err(TurnError::Failed(error.to_string()))
+		}
+	}
+
+	async fn haiku_text(
+		&mut self,
+		system: &str,
+		user: String,
+		max_tokens: u32
+	) -> Result<String, TurnError> {
+		let body = json!({
+			"model": Model::Haiku.id(),
+			"max_tokens": max_tokens,
+			"thinking": { "type": "disabled" },
+			"output_config": { "effort": "low" },
+			"system": [{ "type": "text", "text": system.trim_end() }],
+			"messages": [{ "role": "user", "content": user }]
+		});
+		Ok(self.model(Model::Haiku, &body).await?.text())
+	}
+
+	async fn read(&self, tool: &str, arguments: Value) -> Result<Value, TurnError> {
+		self.agent
+			.backend
+			.call(tool, arguments)
+			.await
+			.map_err(read_failure)
+	}
+
+	async fn optional(
+		&self,
+		tool: &str,
+		arguments: Value
+	) -> Result<Option<Value>, TurnError> {
+		match self.agent.backend.call(tool, arguments).await {
+			Ok(value) => Ok(Some(value)),
+			Err(CallFailure::Missing(_)) => Ok(None),
+			Err(CallFailure::Tool(error)) if ends_turn(&error) => Err(TurnError::Stale),
+			Err(error) => {
+				tracing::warn!(tool, %error, "an optional read failed");
+				Ok(None)
+			}
+		}
+	}
+
+	async fn acknowledge(
+		&mut self,
+		ticket: &Value
+	) -> Result<Option<Outcome>, TurnError> {
+		if !self.haiku()
+			|| render::text(ticket, "owner") != "agent"
+			|| is_set(ticket, "solve_check")
+			|| is_set(ticket, "info_gathering_since")
+			|| is_set(ticket, "audit_finding")
+		{
+			return Ok(None);
+		}
+		let messages = items(ticket, "messages");
+		let start = messages
+			.iter()
+			.rposition(|message| matches!(kind_of(message), "agent" | "staff"))
+			.map_or(0, |at| at + 1);
+		let since = start
+			.checked_sub(1)
+			.and_then(|at| messages.get(at))
+			.and_then(created);
+		let pending: Vec<&Value> = messages[start..]
+			.iter()
+			.filter(|message| kind_of(message) == "contact")
+			.collect();
+		let triage = |message: &&Value| render::text(message, "triage");
+		if pending.is_empty()
+			|| pending.iter().any(|message| triage(message) == "run")
+			|| !pending.iter().any(|message| triage(message) == "classify")
+		{
+			return Ok(None);
+		}
+		let new_whisper = items(ticket, "whispers").iter().any(|whisper| {
+			match (created(whisper), since) {
+				(Some(at), Some(since)) => at > since,
+				_ => true
+			}
+		});
+		if new_whisper {
+			return Ok(None);
+		}
+		let mut user = String::from("<messages>\n");
+		for message in &pending {
+			user.push_str("<message>");
+			user.push_str(&render::slot("ticket", &render::text(message, "content")));
+			user.push_str("</message>\n");
+		}
+		user.push_str("</messages>");
+		let answer = self.haiku_text(CLASSIFY, user, 16).await?;
+		Ok(answer
+			.trim()
+			.to_uppercase()
+			.starts_with("ACK")
+			.then_some(Outcome::Ack))
+	}
+
+	async fn pick_macro(
+		&mut self,
+		ticket: &Value,
+		history: Option<&Value>
+	) -> Result<Option<Outcome>, TurnError> {
+		if !self.haiku()
+			|| render::text(ticket, "owner") != "agent"
+			|| is_set(ticket, "solve_check")
+			|| is_set(ticket, "info_gathering_since")
+			|| is_set(ticket, "audit_finding")
+			|| !items(ticket, "whispers").is_empty()
+			|| items(ticket, "messages")
+				.iter()
+				.any(|message| matches!(kind_of(message), "agent" | "staff"))
+		{
+			return Ok(None);
+		}
+		let category = render::text(ticket, "category");
+		let query = if category.is_empty() {
+			json!({})
+		} else {
+			json!({ "category": category })
+		};
+		let Some(macros) = self.optional(MACROS, query).await? else {
+			return Ok(None);
+		};
+		let entries: Vec<&Value> = list(&macros, "items")
+			.iter()
+			.filter(|entry| entry.get("stale").and_then(Value::as_bool) != Some(true))
+			.collect();
+		if entries.is_empty() {
+			return Ok(None);
+		}
+		let mut catalog = String::from("<macros>\n");
+		for entry in &entries {
+			let preview: String = macro_text(entry).chars().take(MACRO_PREVIEW).collect();
+			let _ = writeln!(
+				catalog,
+				"<macro id=\"{}\" name=\"{}\">{}</macro>",
+				render::text(entry, "id"),
+				render::unwrap(&render::text(entry, "name")).replace('"', "'"),
+				preview
+			);
+		}
+		catalog.push_str("</macros>");
+		let view = TurnView {
+			ticket,
+			history,
+			incidents: None,
+			digests: &[],
+			model: Model::Haiku,
+			opus_on: false
+		};
+		let user = format!("{}\n{catalog}", render::turn_message(&view));
+		let answer = self.haiku_text(MACRO, user, 64).await?;
+		let answer = answer.trim();
+		let Some(chosen) = entries
+			.iter()
+			.find(|entry| !answer.is_empty() && render::text(entry, "id") == answer)
+		else {
+			return Ok(None);
+		};
+		let id = render::text(chosen, "id");
+		let rendered = self
+			.optional(READ_MACRO, json!({ "id": id, "ticket_id": self.ticket_id }))
+			.await?
+			.map(|found| render::text(&found, "rendered"))
+			.filter(|text| !text.is_empty());
+		let content = if let Some(text) = rendered {
+			render::unwrap(&text).to_owned()
+		} else {
+			let body = macro_text(chosen);
+			if body.contains("{{") {
+				return Ok(None);
+			}
+			body
+		};
+		let body = json!({
+			"turn_id": self.turn_id,
+			"content": content,
+			"macro_id": id
+		});
+		match self
+			.agent
+			.backend
+			.call(
+				"support_agent_reply",
+				json!({ "id": self.ticket_id, "body": body })
+			)
+			.await
+		{
+			Ok(sent) => {
+				self.note_reply(&sent);
+				tracing::info!(ticket = %self.ticket_id, "Haiku picked a macro");
+				Ok(Some(self.outcome()))
+			}
+			Err(CallFailure::Tool(error)) if ends_turn(&error) => Err(TurnError::Stale),
+			Err(error) => {
+				tracing::warn!(%error, "the macro reply failed, handing the turn to Sonnet");
+				Ok(None)
+			}
+		}
+	}
+
+	async fn slices(&self, attachment_id: &str) -> Result<Option<String>, TurnError> {
+		let fetch = |range: Value| {
+			let mut arguments = json!({ "id": attachment_id, "turn_id": self.turn_id });
+			if let (Some(arguments), Value::Object(range)) =
+				(arguments.as_object_mut(), range)
+			{
+				arguments.extend(range);
+			}
+			self.agent.backend.call(ATTACHMENT_TEXT, arguments)
+		};
+		let head = match fetch(json!({ "from": 1, "to": HEAD_LINES })).await {
+			Ok(head) if withheld(&head) => return Err(TurnError::HandedOff),
+			Ok(head) => head,
+			Err(CallFailure::Tool(error)) if ends_turn(&error) => {
+				return Err(TurnError::Stale);
+			}
+			Err(error) => {
+				tracing::info!(attachment = attachment_id, %error, "skipping a log digest");
+				return Ok(None);
+			}
+		};
+		let mut text =
+			format!("=== lines 1 to {HEAD_LINES} ===\n{}\n", slice_text(&head));
+		let total = head.get("total_lines").and_then(Value::as_u64);
+		if total.is_some_and(|total| total <= HEAD_LINES) {
+			return Ok(Some(text));
+		}
+		let tail_from =
+			total.map(|total| total.saturating_sub(TAIL_LINES - 1).max(HEAD_LINES + 1));
+		let mut ranges: Vec<(String, Value)> = GREPS
+			.iter()
+			.map(|needle| {
+				let mut range = json!({ "from": HEAD_LINES + 1, "grep": needle });
+				if let Some(tail_from) = tail_from {
+					range["to"] = json!(tail_from - 1);
+				}
+				(format!("lines containing \"{needle}\""), range)
+			})
+			.collect();
+		if let (Some(total), Some(tail_from)) = (total, tail_from) {
+			ranges.push((
+				format!("lines {tail_from} to {total}"),
+				json!({ "from": tail_from, "to": total })
+			));
+		}
+		for (label, range) in ranges {
+			match fetch(range).await {
+				Ok(slice) if withheld(&slice) => return Err(TurnError::HandedOff),
+				Ok(slice) if slice.get("matches").and_then(Value::as_u64) == Some(0) => {}
+				Ok(slice) => {
+					let _ = writeln!(text, "=== {label} ===\n{}", slice_text(&slice));
+				}
+				Err(CallFailure::Tool(error)) if ends_turn(&error) => {
+					return Err(TurnError::Stale);
+				}
+				Err(CallFailure::Tool(error)) if error.is(429, "budget") => break,
+				Err(error) => {
+					tracing::info!(attachment = attachment_id, %error, "a log slice failed");
+				}
+			}
+		}
+		Ok(Some(text))
+	}
+
+	async fn digest_logs(&mut self, ticket: &Value) -> Result<Vec<Digest>, TurnError> {
+		let logs: Vec<String> = items(ticket, "attachments")
+			.iter()
+			.filter(|file| {
+				matches!(render::text(file, "kind").as_str(), "log" | "crash_report")
+			})
+			.filter(|file| file.get("gone").and_then(Value::as_bool) != Some(true))
+			.map(|file| render::text(file, "id"))
+			.filter(|id| !id.is_empty())
+			.collect();
+		let known = |id: &str| {
+			self.agent
+				.digests
+				.lock()
+				.ok()
+				.and_then(|digests| digests.get(id).cloned())
+		};
+		let fresh: Vec<String> = logs
+			.iter()
+			.filter(|id| known(id).is_none())
+			.cloned()
+			.collect();
+		if !fresh.is_empty()
+			&& self.haiku()
+			&& self.agent.backend.has_tool(ATTACHMENT_TEXT).await
+		{
+			for id in fresh {
+				let Some(slices) = self.slices(&id).await? else {
+					continue;
+				};
+				let mut parts = Vec::new();
+				for chunk in chunks(&slices, DIGEST_CHUNK) {
+					let user = format!(
+						"<log file=\"{id}\">\n{}\n</log>",
+						render::slot("log", &chunk)
+					);
+					parts.push(self.haiku_text(DIGEST, user, 4_000).await?);
+				}
+				let digest = parts.join("\n").trim().to_owned();
+				if digest.is_empty() {
+					continue;
+				}
+				let screened = self
+					.agent
+					.backend
+					.call(
+						"screen_support_agent_digest",
+						json!({
+							"id": self.ticket_id,
+							"body": { "text": digest, "attachment_id": id }
+						})
+					)
+					.await;
+				match screened {
+					Ok(result)
+						if result.get("clean").and_then(Value::as_bool) == Some(true) =>
+					{
+						let text = render::text(&result, "digest");
+						if let Ok(mut digests) = self.agent.digests.lock() {
+							digests.insert(id.clone(), text);
+						}
+					}
+					Ok(_) => return Err(TurnError::HandedOff),
+					Err(CallFailure::Tool(error))
+						if error.is(503, "screening_unavailable") =>
+					{
+						tracing::info!(attachment = %id, "screening isn't answering, leaving out the log digests");
+						break;
+					}
+					Err(failure) => return Err(read_failure(failure))
+				}
+			}
+		}
+		Ok(logs
+			.into_iter()
+			.filter_map(|id| {
+				known(&id).map(|text| Digest {
+					attachment_id: id,
+					text
+				})
+			})
+			.collect())
+	}
+
+	fn note_reply(&mut self, sent: &Value) {
+		let delivery = sent
+			.get("held")
+			.and_then(Value::as_str)
+			.map_or_else(|| render::text(sent, "delivery"), |_| "held".to_owned());
+		self.delivery = Some(delivery);
+	}
+
+	fn outcome(&self) -> Outcome {
+		if self.handed {
+			Outcome::Handoff
+		} else if self.delivery.as_deref() == Some("held") {
+			Outcome::Held
+		} else if self.delivery.is_some() {
+			Outcome::Replied
+		} else {
+			Outcome::Noted
+		}
+	}
+
+	fn effort(&self, model: Model, ticket: &Value, digests: &[Digest]) -> String {
+		match model {
+			Model::Opus => self.agent.config.opus_effort.clone(),
+			Model::Haiku => "low".to_owned(),
+			Model::Sonnet => {
+				let evidence = !digests.is_empty()
+					|| is_set(ticket, "log_summary")
+					|| items(ticket, "attachments").iter().any(|file| {
+						matches!(
+							render::text(file, "kind").as_str(),
+							"log" | "crash_report"
+						)
+					});
+				let waiting =
+					is_set(ticket, "escalated_at") || is_set(ticket, "incident");
+				if evidence && !waiting {
+					"medium"
+				} else {
+					"low"
+				}
+				.to_owned()
+			}
+		}
+	}
+
+	fn request(
+		&self,
+		model: Model,
+		effort: &str,
+		system: &Value,
+		messages: &[Value]
+	) -> Value {
+		json!({
+			"model": model.id(),
+			"max_tokens": MAIN_MAX_TOKENS,
+			"thinking": { "type": "adaptive" },
+			"output_config": { "effort": effort },
+			"cache_control": { "type": "ephemeral" },
+			"system": system,
+			"tools": self.agent.tools(),
+			"messages": messages
+		})
+	}
+
+	fn use_opus(&self, model: &mut Model) -> (String, bool) {
+		if *model == Model::Opus {
+			return ("This turn is already on Opus.".to_owned(), false);
+		}
+		if !self.opus() {
+			return (
+				"Opus is off right now (opus=\"off\"). Hand off to a person instead."
+					.to_owned(),
+				true
+			);
+		}
+		if self.delivery.is_some() {
+			return (
+				"A reply already went out this turn, so the turn can't move to Opus now."
+					.to_owned(),
+				true
+			);
+		}
+		*model = Model::Opus;
+		(
+			"Moved this turn to Opus. Carry on with the ticket.".to_owned(),
+			false
+		)
+	}
+
+	async fn run_tool(
+		&mut self,
+		block: &Value,
+		model: &mut Model
+	) -> Result<Value, TurnError> {
+		let id = render::text(block, "id");
+		let name = render::text(block, "name");
+		let input = block.get("input").cloned().unwrap_or_else(|| json!({}));
+		if name == USE_OPUS {
+			let (text, error) = self.use_opus(model);
+			return Ok(tool_result(&id, &text, error));
+		}
+		let Some(route) = tools::route(&name, &input, self.ticket_id, self.turn_id)
+		else {
+			return Ok(tool_result(
+				&id,
+				&format!(
+					"There is no tool named {name}, or a required field is missing."
+				),
+				true
+			));
+		};
+		if route.kind == Kind::Read && self.used_tokens >= self.budget_tokens {
+			return Ok(tool_result(&id, BUDGET_NOTE, true));
+		}
+		if route.kind == Kind::Reply && self.delivery.is_some() {
+			return Ok(tool_result(
+				&id,
+				"You already sent this turn's reply. Only one reply goes out per turn.",
+				true
+			));
+		}
+		match self.agent.backend.call(route.tool, route.arguments).await {
+			Ok(value) => {
+				match route.kind {
+					Kind::Reply => self.note_reply(&value),
+					Kind::Handoff => self.handed = true,
+					Kind::Write => self.wrote = true,
+					Kind::Read => {}
+				}
+				Ok(tool_result(&id, &content_text(&value), false))
+			}
+			Err(CallFailure::Missing(_)) => Ok(tool_result(
+				&id,
+				"This tool isn't available yet. Carry on without it.",
+				true
+			)),
+			Err(CallFailure::Tool(error)) if ends_turn(&error) => Err(TurnError::Stale),
+			Err(CallFailure::Tool(error)) => Ok(tool_result(&id, &error.text, true)),
+			Err(error @ CallFailure::Connection(_)) =>
+				Err(TurnError::Failed(error.to_string())),
+		}
+	}
+
+	async fn converse(
+		&mut self,
+		ticket: &Value,
+		history: Option<&Value>,
+		incidents: Option<&Value>,
+		digests: &[Digest]
+	) -> Result<Outcome, TurnError> {
+		let notes = render::text(ticket, "agent_notes");
+		let mut model = if self.opus() && opus_issue_open(&notes) {
+			Model::Opus
+		} else {
+			Model::Sonnet
+		};
+		let view = TurnView {
+			ticket,
+			history,
+			incidents,
+			digests,
+			model,
+			opus_on: self.opus()
+		};
+		let persona = ticket.get("persona").and_then(Value::as_str);
+		let system = self.agent.system_blocks(persona);
+		let mut messages =
+			vec![json!({ "role": "user", "content": render::turn_message(&view) })];
+		let mut budget_noted = false;
+		for _ in 0..MAX_STEPS {
+			if self.used_tokens >= self.budget_tokens {
+				if self.over_budget_calls >= OVER_BUDGET_CALLS {
+					tracing::info!(ticket = %self.ticket_id, "the turn's token budget is used up");
+					break;
+				}
+				self.over_budget_calls += 1;
+			}
+			let effort = self.effort(model, ticket, digests);
+			let body = self.request(model, &effort, &system, &messages);
+			let started = Instant::now();
+			let message = self.model(model, &body).await?;
+			self.last_request = Some((model, body, started));
+			let uses_tools = message.stop_reason.as_deref() == Some("tool_use");
+			let calls: Vec<Value> = message
+				.content
+				.iter()
+				.filter(|block| {
+					block.get("type").and_then(Value::as_str) == Some("tool_use")
+				})
+				.cloned()
+				.collect();
+			messages.push(json!({ "role": "assistant", "content": message.content }));
+			if !uses_tools || calls.is_empty() {
+				break;
+			}
+			let mut results = Vec::with_capacity(calls.len() + 1);
+			for call in &calls {
+				results.push(self.run_tool(call, &mut model).await?);
+			}
+			if self.used_tokens >= self.budget_tokens && !budget_noted {
+				results.push(json!({ "type": "text", "text": BUDGET_NOTE }));
+				budget_noted = true;
+			}
+			messages.push(json!({ "role": "user", "content": results }));
+			if self.handed {
+				break;
+			}
+		}
+		Ok(self.outcome())
+	}
+
+	async fn attempt(&mut self) -> Result<Outcome, TurnError> {
+		let ticket = self
+			.read("get_support_agent_ticket", json!({ "id": self.ticket_id }))
+			.await?;
+		let history = self
+			.optional(
+				"support_agent_contact_history",
+				json!({ "ticket_id": self.ticket_id })
+			)
+			.await?;
+		let incidents = self
+			.optional("support_agent_incidents", json!({ "status": "active" }))
+			.await?;
+		if let Some(outcome) = self.acknowledge(&ticket).await? {
+			return Ok(outcome);
+		}
+		if let Some(outcome) = self.pick_macro(&ticket, history.as_ref()).await? {
+			return Ok(outcome);
+		}
+		let digests = self.digest_logs(&ticket).await?;
+		self.converse(&ticket, history.as_ref(), incidents.as_ref(), &digests)
+			.await
+	}
+
+	async fn switch_key(&mut self) -> Result<(), TurnError> {
+		let result = self
+			.agent
+			.backend
+			.call(
+				"support_agent_key_empty",
+				json!({
+					"id": self.ticket_id,
+					"turn_id": self.turn_id,
+					"body": { "key_ref": self.key_ref }
+				})
+			)
+			.await;
+		match result {
+			Ok(next) => {
+				let key_ref = render::text(&next, "key_ref");
+				if !self.agent.anthropic.has_key(&key_ref) {
+					return Err(TurnError::Failed(format!(
+						"the backend picked key_ref {key_ref}, which this process \
+						 doesn't hold"
+					)));
+				}
+				tracing::info!(from = %self.key_ref, to = %key_ref, "switched to the next key");
+				self.key_ref = key_ref;
+				Ok(())
+			}
+			Err(CallFailure::Tool(error)) if error.is(503, "agent_paused") =>
+				Err(TurnError::HandedOff),
+			Err(failure) => Err(read_failure(failure))
+		}
+	}
+
+	async fn body(&mut self) -> Result<Outcome, TurnError> {
+		match self.attempt().await {
+			Err(TurnError::Balance) => {
+				self.switch_key().await?;
+				match self.attempt().await {
+					Err(TurnError::Balance) => Err(TurnError::Failed(
+						"the next key ran out of credit too".to_owned()
+					)),
+					other => other
+				}
+			}
+			other => other
+		}
+	}
+
+	async fn end(&self, outcome: Outcome) {
+		let body = json!({
+			"outcome": outcome.as_str(),
+			"model": self.highest.map(Model::id),
+			"prompt_version": PROMPT_VERSION
+		});
+		let ended = self
+			.agent
+			.backend
+			.call(
+				"end_support_agent_turn",
+				json!({ "id": self.ticket_id, "turn_id": self.turn_id, "body": body })
+			)
+			.await;
+		match ended {
+			Ok(_) => {}
+			Err(CallFailure::Tool(error)) if error.is(409, "turn_stale") => {}
+			Err(error) => {
+				tracing::warn!(ticket = %self.ticket_id, %error, "couldn't end the turn");
+			}
+		}
+	}
+}
+
+fn start_failure(failure: CallFailure) -> Disposition {
+	match failure {
+		CallFailure::Tool(error) => match (error.status, error.code.as_str()) {
+			(409, "turn_running") => {
+				tracing::debug!("another turn is running, trying again in a minute");
+				Disposition::RetryAfter(Duration::from_secs(60))
+			}
+			(429, code) => {
+				let wait = error
+					.retry_after
+					.unwrap_or(Duration::from_secs(60))
+					.max(Duration::from_secs(1));
+				tracing::debug!(code, wait = wait.as_secs(), "the backend asked to wait");
+				Disposition::RetryAfter(wait)
+			}
+			(503, "screening_unavailable") => {
+				tracing::info!("screening isn't answering, trying again shortly");
+				Disposition::RetryAfter(SCREENING_WAIT)
+			}
+			(status, code) => {
+				tracing::info!(status, code, "the backend didn't start a turn");
+				Disposition::Drop
+			}
+		},
+		CallFailure::Connection(error) => {
+			tracing::warn!(%error, "couldn't reach the backend to start a turn");
+			Disposition::RetryAfter(Duration::from_secs(30))
+		}
+		CallFailure::Missing(tool) => {
+			tracing::error!(tool, "the backend has no turn start tool");
+			Disposition::Drop
+		}
+	}
+}
+
+pub async fn run(agent: Arc<Agent>, ticket_id: Uuid) -> Disposition {
+	agent.keepalive.forget(ticket_id);
+	let started = match agent
+		.backend
+		.call("start_support_agent_turn", json!({ "id": ticket_id }))
+		.await
+	{
+		Ok(started) => started,
+		Err(failure) => return start_failure(failure)
+	};
+	let started: Started = match serde_json::from_value(started) {
+		Ok(started) => started,
+		Err(error) => {
+			tracing::error!(%error, "the turn start answer didn't parse");
+			return Disposition::Failed;
+		}
+	};
+	let key_ref = match started.key_ref {
+		Some(key_ref) => key_ref,
+		None if agent.config.keys.len() == 1 =>
+			agent.config.keys.keys().next().cloned().unwrap_or_default(),
+		None => String::new()
+	};
+	let mut turn = Turn {
+		agent: &agent,
+		ticket_id,
+		turn_id: started.turn_id,
+		key_ref,
+		models: started
+			.models
+			.iter()
+			.filter_map(|tier| Model::from_tier(tier))
+			.collect(),
+		budget_tokens: started.budget.tokens,
+		used_tokens: 0,
+		over_budget_calls: 0,
+		deadline: Instant::now() + TURN_LIMIT,
+		highest: None,
+		delivery: None,
+		wrote: false,
+		handed: false,
+		last_request: None
+	};
+	tracing::info!(
+		ticket = %ticket_id,
+		turn = %turn.turn_id,
+		key_ref = %turn.key_ref,
+		pacing_step = started.pacing_step,
+		"turn started"
+	);
+	let result = if agent.anthropic.has_key(&turn.key_ref) {
+		match timeout_at(turn.deadline, turn.body()).await {
+			Ok(result) => result,
+			Err(_) => Err(TurnError::Failed("the turn ran over its time".to_owned()))
+		}
+	} else {
+		Err(TurnError::Failed(format!(
+			"no key is configured for key_ref {}",
+			turn.key_ref
+		)))
+	};
+	if let Some((model, body, started_at)) = turn.last_request.take()
+		&& agent.config.keepalive
+		&& result.is_ok()
+	{
+		agent
+			.keepalive
+			.remember(ticket_id, &turn.key_ref, model, body, started_at);
+	}
+	match result {
+		Ok(outcome) => {
+			tracing::info!(ticket = %ticket_id, outcome = outcome.as_str(), wrote = turn.wrote, "turn ended");
+			turn.end(outcome).await;
+			Disposition::Done
+		}
+		Err(TurnError::Stale) => {
+			tracing::info!(ticket = %ticket_id, "the turn lost the ticket");
+			turn.end(turn.outcome()).await;
+			Disposition::Drop
+		}
+		Err(TurnError::HandedOff) => {
+			tracing::info!(ticket = %ticket_id, "the backend handed the ticket to a person");
+			turn.end(Outcome::Handoff).await;
+			Disposition::Drop
+		}
+		Err(TurnError::Balance) => {
+			tracing::warn!(ticket = %ticket_id, "out of credit");
+			turn.end(Outcome::Error).await;
+			Disposition::Failed
+		}
+		Err(TurnError::Failed(reason)) => {
+			tracing::warn!(ticket = %ticket_id, %reason, "the turn failed");
+			turn.end(Outcome::Error).await;
+			Disposition::Failed
+		}
+	}
+}
