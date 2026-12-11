@@ -160,6 +160,17 @@ fn id_of(arguments: &Value, key: &str) -> Option<Uuid> {
 		.and_then(|raw| Uuid::parse_str(raw).ok())
 }
 
+fn same_issue(issue: &Value, link: &Value) -> bool {
+	if let Some(id) = text(link, "issue_id") {
+		return text(issue, "id").as_deref() == Some(id.as_str())
+			|| text(issue, "issue_id").as_deref() == Some(id.as_str());
+	}
+	let number = issue.get("number").and_then(Value::as_u64);
+	number.is_some()
+		&& number == link.get("number").and_then(Value::as_u64)
+		&& text(issue, "repo") == text(link, "repo")
+}
+
 fn body(arguments: &Value) -> Value {
 	arguments.get("body").cloned().unwrap_or_else(|| json!({}))
 }
@@ -560,6 +571,22 @@ impl ReplayStub {
 				json!({ "issue_id": Uuid::now_v7(), "number": number, "state": "open" })
 			);
 		}
+		if name == "support_agent_link_issue" {
+			let workaround = self
+				.library
+				.issues
+				.iter()
+				.find(|issue| same_issue(issue, body))
+				.and_then(|issue| issue.get("workaround"))
+				.cloned()
+				.unwrap_or(Value::Null);
+			live.records
+				.entry(ticket)
+				.or_default()
+				.linked_issues
+				.push(body.clone());
+			return Ok(json!({ "ok": true, "workaround": workaround }));
+		}
 		let record = live.records.entry(ticket).or_default();
 		match name {
 			"support_agent_note" =>
@@ -580,7 +607,6 @@ impl ReplayStub {
 			"support_agent_escalate" => record
 				.escalations
 				.push(text(body, "question").unwrap_or_default()),
-			"support_agent_link_issue" => record.linked_issues.push(body.clone()),
 			_ => {}
 		}
 		Ok(json!({ "ok": true }))

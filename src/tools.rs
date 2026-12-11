@@ -150,8 +150,9 @@ pub fn definitions() -> Value {
 		),
 		tool(
 			"search_issues",
-			"Search open GitHub issues in an allowlisted repo. Returns number, title \
-			 and labels only. Search before filing a bug.",
+			"Search open GitHub issues in an allowlisted repo. Returns number, title, \
+			 labels and any workaround the team approved for players. Search before \
+			 filing a bug.",
 			object(
 				&json!({
 					"repo": {"type": "string", "description": "owner/name, such as Polyfrost/OneConfig."},
@@ -298,7 +299,7 @@ pub fn definitions() -> Value {
 		tool(
 			"link_issue",
 			"Link this ticket to an existing issue, by its support issue id or by repo \
-			 and number.",
+			 and number. Returns any workaround the team approved for players.",
 			object(
 				&json!({
 					"issue_id": {"type": "string"},

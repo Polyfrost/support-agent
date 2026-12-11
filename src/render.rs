@@ -362,16 +362,28 @@ pub fn turn_message(view: &TurnView<'_>) -> String {
 			.filter_map(Value::as_str)
 			.collect::<Vec<_>>()
 			.join(",");
+		let fingerprint = text(issue, "fingerprint");
+		let fingerprint = if fingerprint.is_empty() {
+			String::new()
+		} else {
+			format!(" fingerprint=\"{}\"", attr(&fingerprint))
+		};
 		let _ = writeln!(
 			out,
 			"<matching_issue repo=\"{}\" number=\"{}\" state=\"{}\" \
-			 signatures=\"{}\">{}</matching_issue>",
+			 signatures=\"{}\"{fingerprint}>\n<title>{}</title>",
 			attr(&text(issue, "repo")),
 			text(issue, "number"),
 			text(issue, "state"),
 			attr(&signatures),
 			slot("github", &text(issue, "title"))
 		);
+		let workaround = text(issue, "workaround");
+		let workaround = workaround.trim();
+		if !workaround.is_empty() {
+			let _ = writeln!(out, "<workaround>{}</workaround>", slot("staff", workaround));
+		}
+		out.push_str("</matching_issue>\n");
 	}
 	out.push_str("<attachments>\n");
 	attachments(ticket, &mut out);
