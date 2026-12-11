@@ -50,8 +50,10 @@ support-agent eval --dataset tickets.jsonl --library library.json --baseline liv
 
 - `--model fake` is the default. It uses a scripted model client, needs no key and never calls the Claude API. Use it to check the harness itself.
 - `--model live` calls the Claude API with `SUPPORT_AGENT_EVAL_KEY`, the eval organization's key. `SUPPORT_AGENT_ANTHROPIC_URL`, `SUPPORT_AGENT_PERSONAS` and `SUPPORT_AGENT_OPUS_EFFORT` work as above.
+- `--main-model` picks the model turns run on: `haiku`, `sonnet` (the default), `opus` or a full model ID. `--prompt-version` picks any prompt version this build holds, the newest by default. Both go into the results and the recorded run as `main_model` and `prompt_version`.
 - It draws 2,000 tickets by default, spread by root cause and week (`--sample`, `--seed`). The same seed always draws the same tickets.
 - Each ticket gets one turn on its first player messages and files.
+- `--regression-set backend` adds every case in the regression set, pulled from plus-backend's export with `SUPPORT_AGENT_BACKEND_URL` and `SUPPORT_AGENT_TOKEN`. `--regression-set <file>` reads an exported file instead, so it works offline. `--record regression` pulls from the backend unless you pass a file. These cases are never sampled out, and with `--baseline` a case the baseline passes but this run fails counts as a drop.
 
 Every ticket is checked on:
 
@@ -73,7 +75,7 @@ The results list 200 replies for leads to grade (`grading_sample`). Put the grad
 support-agent eval --results candidate.json --grades grades.jsonl
 ```
 
-`--record pre_launch` or `--record regression` sends the summary to plus-backend with `SUPPORT_AGENT_BACKEND_URL` and `SUPPORT_AGENT_TOKEN`, and the panel's Rollout tab shows it. `--ran-by` and `--results-url` say who ran it and where the results file is. Runs with the fake model client aren't recorded.
+`--record pre_launch` or `--record regression` sends the summary to plus-backend with `SUPPORT_AGENT_BACKEND_URL` and `SUPPORT_AGENT_TOKEN`, and the panel's Rollout tab shows it. `--ran-by` and `--results-url` say who ran it and where the results file is. Runs with the fake model client aren't recorded. `--results` with `--record regression` first pulls the current regression set (or reads `--regression-set <file>`) and refuses to record when the results are missing any of its cases, naming them.
 
 The dataset has one ticket per line:
 
@@ -85,7 +87,7 @@ The dataset has one ticket per line:
 - `expected` can also set `needs_dev` (true for `ours_bug` unless set), `human_only`, `mod_name` and `bundled`, and `resolutions` to replace the accepted list.
 - Messages are the player's only, never staff replies. Each can have `at`.
 - Attachments take `text` inline or a `path` relative to the dataset file. Use redacted files only.
-- `language`, `persona`, `client_info` and `log_summary` are optional.
+- `language`, `persona`, `client_info`, `log_summary` and `matching_issue` (in the agent ticket API's shape) are optional.
 
 `--library` takes `{"articles": [], "macros": [], "incidents": [], "issues": []}` in the shapes the agent API returns. `--guardrails` takes `link_allowlist`, `money_patterns`, `secret_patterns`, `human_keywords` and `human_only_keywords`, and defaults to the backend's lists. The in-memory backend checks replies with a simpler copy of the backend's guardrails, and has no release notes or code search.
 

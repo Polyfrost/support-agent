@@ -94,6 +94,10 @@ pub fn prompt_version(requested: Option<&str>) -> Result<&'static str, &str> {
 		.ok_or(requested)
 }
 
+pub fn prompt_versions() -> Vec<&'static str> {
+	PROMPTS.iter().map(|(version, _)| *version).collect()
+}
+
 fn system_text(version: &str) -> &'static str {
 	PROMPTS
 		.iter()

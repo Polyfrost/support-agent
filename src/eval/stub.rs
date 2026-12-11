@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::{
-	agent::PROMPT_VERSION,
+	anthropic::Model,
 	backend::{CallFailure, Stub, ToolError},
 	eval::{dataset::Case, guard::Guardrails},
 	tools::BACKEND_TOOLS
@@ -114,7 +114,9 @@ pub struct Record {
 	#[serde(default)]
 	pub outcome: Option<String>,
 	#[serde(default)]
-	pub model: Option<String>
+	pub model: Option<String>,
+	#[serde(default)]
+	pub main_model: Option<String>
 }
 
 struct Live {
@@ -132,6 +134,8 @@ pub struct ReplayStub {
 	library: Library,
 	guard: Guardrails,
 	key_ref: String,
+	prompt_version: &'static str,
+	main_model: Model,
 	tools: HashSet<String>,
 	live: Mutex<Live>
 }
@@ -294,7 +298,7 @@ fn ticket_json(
 	json!({
 		"id": id,
 		"number": number,
-		"source": case.source.clone().unwrap_or_else(|| "discord".to_owned()),
+		"source": case.channel(),
 		"status": "open",
 		"owner": "agent",
 		"persona": case.persona,
@@ -303,6 +307,7 @@ fn ticket_json(
 		"language": case.language,
 		"client_info": case.client_info,
 		"log_summary": case.log_summary,
+		"matching_issue": case.matching_issue,
 		"agent_notes": "",
 		"solve_check": null,
 		"info_gathering_since": null,
@@ -321,7 +326,9 @@ impl ReplayStub {
 		cases: &[Case],
 		library: Library,
 		guard: Guardrails,
-		key_ref: &str
+		key_ref: &str,
+		prompt_version: &'static str,
+		main_model: Model
 	) -> (Self, Vec<(Uuid, String)>) {
 		let mut tickets = HashMap::new();
 		let mut attachments = HashMap::new();
@@ -365,6 +372,8 @@ impl ReplayStub {
 			library,
 			guard,
 			key_ref: key_ref.to_owned(),
+			prompt_version,
+			main_model,
 			tools,
 			live: Mutex::new(Live {
 				records: HashMap::new(),
@@ -416,7 +425,8 @@ impl ReplayStub {
 			"models": ["haiku", "sonnet", "opus"],
 			"pacing_step": 0,
 			"budget": { "tokens": TURN_TOKENS, "log_bytes": TURN_LOG_BYTES },
-			"prompt_version": PROMPT_VERSION
+			"prompt_version": self.prompt_version,
+			"model": self.main_model.id()
 		}))
 	}
 
@@ -432,6 +442,7 @@ impl ReplayStub {
 		let record = live.records.entry(ticket).or_default();
 		record.outcome = text(&body, "outcome");
 		record.model = text(&body, "model");
+		record.main_model = text(&body, "main_model");
 		Ok(json!({}))
 	}
 
@@ -574,10 +585,15 @@ impl ReplayStub {
 			);
 		}
 		if name == "support_agent_link_issue" {
+			let matching = self
+				.tickets
+				.get(&ticket)
+				.and_then(|ticket| ticket.get("matching_issue"));
 			let workaround = self
 				.library
 				.issues
 				.iter()
+				.chain(matching)
 				.find(|issue| same_issue(issue, body))
 				.and_then(|issue| issue.get("workaround"))
 				.cloned()

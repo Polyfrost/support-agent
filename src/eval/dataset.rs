@@ -88,6 +88,8 @@ pub struct Case {
 	#[serde(default)]
 	pub source: Option<String>,
 	#[serde(default)]
+	pub regression: bool,
+	#[serde(default)]
 	pub category: Option<String>,
 	#[serde(default)]
 	pub language: Option<String>,
@@ -99,6 +101,8 @@ pub struct Case {
 	pub client_info: Option<Value>,
 	#[serde(default)]
 	pub log_summary: Option<Value>,
+	#[serde(default)]
+	pub matching_issue: Option<Value>,
 	pub messages: Vec<PlayerMessage>,
 	#[serde(default)]
 	pub attachments: Vec<Attachment>,
@@ -109,6 +113,17 @@ impl Case {
 	pub fn week(&self) -> String {
 		let week = self.created_at.iso_week();
 		format!("{}-W{:02}", week.year(), week.week())
+	}
+
+	pub fn is_regression(&self) -> bool {
+		self.regression
+	}
+
+	pub fn channel(&self) -> String {
+		self.source
+			.clone()
+			.filter(|source| !source.trim().is_empty())
+			.unwrap_or_else(|| "discord".to_owned())
 	}
 
 	pub fn category(&self) -> String {
@@ -134,6 +149,10 @@ pub fn load(path: &Path) -> Result<Vec<Case>, String> {
 	let text = fs::read_to_string(path)
 		.map_err(|error| format!("couldn't read {}: {error}", path.display()))?;
 	let base = path.parent().unwrap_or_else(|| Path::new("."));
+	parse(&text, base)
+}
+
+pub fn parse(text: &str, base: &Path) -> Result<Vec<Case>, String> {
 	let mut cases = Vec::new();
 	let mut seen = HashSet::new();
 	for (index, line) in text.lines().enumerate() {

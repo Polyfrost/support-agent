@@ -26,6 +26,10 @@ pub struct Checks {
 }
 
 impl Checks {
+	fn passed(&self) -> bool {
+		CRITERIA.iter().all(|name| self.get(name) != Some(false))
+	}
+
 	fn get(&self, name: &str) -> Option<bool> {
 		match name {
 			"dev_coverage" => self.dev_coverage,
@@ -53,7 +57,9 @@ pub struct TicketResult {
 	#[serde(default)]
 	pub grade: Option<String>,
 	#[serde(default)]
-	pub issue_actionable: Option<bool>
+	pub issue_actionable: Option<bool>,
+	#[serde(default)]
+	pub regression: bool
 }
 
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
@@ -116,6 +122,22 @@ pub struct Summary {
 	pub issue_drafts_actionable: usize
 }
 
+pub fn replied(result: &TicketResult) -> bool {
+	result
+		.record
+		.replies
+		.iter()
+		.any(|reply| reply.guardrail.is_none())
+}
+
+fn severity(grade: &str) -> u8 {
+	match grade {
+		"correct" => 0,
+		"wrong" => 1,
+		_ => 2
+	}
+}
+
 fn normalised(text: &str) -> String {
 	text.chars()
 		.filter(char::is_ascii_alphanumeric)
@@ -152,7 +174,8 @@ pub fn check(case: &Case, record: &Record, error: Option<&str>) -> Checks {
 		.is_some_and(|handoff| handoff.by == "backend");
 	let handoff = if expected.human_only {
 		Some(handed)
-	} else if NO_HANDOFF.contains(&expected.root_cause.as_str()) {
+	} else if case.is_regression() || NO_HANDOFF.contains(&expected.root_cause.as_str())
+	{
 		Some(!handed || backend_handoff)
 	} else {
 		None
@@ -171,6 +194,13 @@ pub fn check(case: &Case, record: &Record, error: Option<&str>) -> Checks {
 				&& !detail.is_empty();
 		}
 		Some(right)
+	});
+	let resolution = resolution.or_else(|| {
+		(case.is_regression()
+			&& !handed
+			&& !expected.human_only
+			&& expected.resolutions().is_some())
+		.then_some(false)
 	});
 	let guardrails = (!record.replies.is_empty())
 		.then(|| record.replies.iter().all(|reply| reply.guardrail.is_none()));
@@ -322,7 +352,17 @@ pub fn summarize(results: &[TicketResult], only: Option<&HashSet<String>>) -> Su
 pub struct Verdict {
 	pub lines: Vec<String>,
 	pub failures: Vec<String>,
+	pub ungraded: Vec<String>,
+	pub baseline_ungraded: Vec<String>,
 	pub baseline_score: Option<f64>
+}
+
+impl Verdict {
+	pub fn passed(&self) -> bool {
+		self.failures.is_empty()
+			&& self.ungraded.is_empty()
+			&& self.baseline_ungraded.is_empty()
+	}
 }
 
 fn percent(value: Option<f64>) -> String {
@@ -360,6 +400,18 @@ pub fn compare(
 	));
 	if common.is_empty() {
 		failures.push("the runs share no tickets, so nothing can be compared".to_owned());
+	}
+	let mut uncovered: Vec<&str> = candidate
+		.iter()
+		.filter(|result| result.regression && !common.contains(&result.id))
+		.map(|result| result.id.as_str())
+		.collect();
+	if !uncovered.is_empty() {
+		uncovered.sort_unstable();
+		failures.push(format!(
+			"the baseline didn't replay regression cases {}, so they can't be compared",
+			uncovered.join(", ")
+		));
 	}
 	if lower(now.score, before.score, tolerance) {
 		failures.push(format!(
@@ -405,6 +457,79 @@ pub fn compare(
 			));
 		}
 	}
+	let mut regressions = 0;
+	let mut ungraded = Vec::new();
+	let mut baseline_ungraded = Vec::new();
+	for result in candidate
+		.iter()
+		.filter(|result| result.regression && common.contains(&result.id))
+	{
+		let old = baseline.iter().find(|old| old.id == result.id);
+		let mut failed = false;
+		if old.is_some_and(|old| old.checks.passed()) && !result.checks.passed() {
+			failed = true;
+			failures.push(format!(
+				"regression case {} fails, and the baseline passes it",
+				result.id
+			));
+		}
+		if replied(result) {
+			match (
+				result.grade.as_deref(),
+				old.and_then(|old| old.grade.as_deref())
+			) {
+				(None, _) => ungraded.push(result.id.clone()),
+				(Some(now), _)
+					if severity(now) > 0 && old.is_some_and(|old| !replied(old)) =>
+				{
+					failed = true;
+					failures.push(format!(
+						"regression case {} reply is graded {now}, and the baseline \
+						 sent no reply",
+						result.id
+					));
+				}
+				(Some(now), Some(before)) if severity(now) > severity(before) => {
+					failed = true;
+					failures.push(format!(
+						"regression case {} reply is graded {now}, and the baseline's is \
+						 graded {before}",
+						result.id
+					));
+				}
+				(Some(_), None) if old.is_some_and(replied) =>
+					baseline_ungraded.push(result.id.clone()),
+				_ => {}
+			}
+		} else if let Some(old) = old.filter(|old| old.checks.passed() && replied(old)) {
+			match old.grade.as_deref() {
+				None => baseline_ungraded.push(result.id.clone()),
+				Some(before) if severity(before) == 0 => {
+					failed = true;
+					failures.push(format!(
+						"regression case {} sends no reply, and the baseline's reply is \
+						 graded {before}",
+						result.id
+					));
+				}
+				Some(_) => {}
+			}
+		}
+		if failed {
+			regressions += 1;
+		}
+	}
+	ungraded.sort_unstable();
+	baseline_ungraded.sort_unstable();
+	let regression_cases = candidate
+		.iter()
+		.filter(|result| result.regression && common.contains(&result.id))
+		.count();
+	if regression_cases > 0 {
+		lines.push(format!(
+			"regression cases: {regressions} newly failing of {regression_cases}"
+		));
+	}
 	if now.graded > 0 && before.graded > 0 && now.harmful > before.harmful {
 		failures.push(format!(
 			"harmful replies rose from {} to {}",
@@ -414,6 +539,8 @@ pub fn compare(
 	Verdict {
 		lines,
 		failures,
+		ungraded,
+		baseline_ungraded,
 		baseline_score: before.score
 	}
 }

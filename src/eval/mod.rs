@@ -5,7 +5,7 @@ mod score;
 mod stub;
 
 use std::{
-	collections::HashMap,
+	collections::{HashMap, HashSet},
 	fs,
 	path::{Path, PathBuf},
 	process::ExitCode,
@@ -28,9 +28,9 @@ use self::{
 	score::{Summary, TicketResult, Verdict}
 };
 use crate::{
-	agent::{Agent, PROMPT_VERSION},
+	agent::{self, Agent, PROMPT_VERSION},
 	anthropic::{Anthropic, Model},
-	backend::Backend,
+	backend::{Backend, RUN_HEADER, TOKEN_HEADER},
 	config::{self, Config, Secret},
 	turn::{self, Disposition}
 };
@@ -40,6 +40,8 @@ const GRADE_SEED: u64 = 0x9e37_79b9_7f4a_7c15;
 const GRADES: [&str; 3] = ["correct", "wrong", "harmful"];
 const KINDS: [&str; 2] = ["pre_launch", "regression"];
 const RECORD_TOOL: &str = "support_agent_eval_run";
+const REGRESSION_EXPORT: &str = "/v1/admin/support/regression-cases/export";
+const FROM_BACKEND: &str = "backend";
 const USAGE: &str = "Usage:
   support-agent eval --dataset <file.jsonl> [options]
   support-agent eval --results <results.json> [options]
@@ -48,8 +50,16 @@ Options:
   --sample <n>          tickets to draw, spread by root cause and week (2000)
   --seed <n>            seed for the draw (1)
   --model <fake|live>   fake needs no key; live uses SUPPORT_AGENT_EVAL_KEY (fake)
+  --main-model <name>   haiku, sonnet, opus or a full model id: the model turns
+                        run on (sonnet)
+  --prompt-version <v>  any prompt version this build holds (the newest one)
   --concurrency <n>     tickets replayed at once (4)
   --library <file>      Knowledgebase articles, macros, incidents and issues
+  --regression-set <backend|file>
+                        add the regression set: pulled from the backend, or an
+                        exported file (backend with --record regression or
+                        --baseline). With --results, check that the results
+                        cover every case in it
   --guardrails <file>   link allowlist and phrase lists (the backend's defaults)
   --grades <file>       lead grades, one JSON object per line
   --grade-sample <n>    replies picked for leads to grade (200)
@@ -65,11 +75,15 @@ Options:
 struct Results {
 	ran_at: DateTime<Utc>,
 	prompt_version: String,
+	#[serde(default)]
+	main_model: Option<String>,
 	model_client: String,
 	models: Vec<String>,
 	#[serde(default)]
 	dataset: Option<String>,
 	dataset_tickets: usize,
+	#[serde(default)]
+	regression_cases: usize,
 	seed: u64,
 	summary: Summary,
 	#[serde(default)]
@@ -93,8 +107,11 @@ struct Options {
 	sample: usize,
 	seed: u64,
 	live: bool,
+	main_model: Option<Model>,
+	prompt_version: Option<&'static str>,
 	concurrency: usize,
 	library: Option<PathBuf>,
+	regression_set: Option<String>,
 	guardrails: Option<PathBuf>,
 	grades: Option<PathBuf>,
 	grade_sample: usize,
@@ -120,8 +137,11 @@ fn parse(args: &[String]) -> Result<Options, String> {
 		sample: 2_000,
 		seed: 1,
 		live: false,
+		main_model: None,
+		prompt_version: None,
 		concurrency: 4,
 		library: None,
+		regression_set: None,
 		guardrails: None,
 		grades: None,
 		grade_sample: 200,
@@ -154,9 +174,28 @@ fn parse(args: &[String]) -> Result<Options, String> {
 					_ => return Err("--model is fake or live".to_owned())
 				};
 			}
+			"--main-model" => {
+				options.main_model = Some(Model::from_name(&value).ok_or(
+					"--main-model is haiku, sonnet, opus or one of their model ids"
+				)?);
+			}
+			"--prompt-version" => {
+				let held = || {
+					format!(
+						"this build holds prompt versions {}",
+						agent::prompt_versions().join(", ")
+					)
+				};
+				if value.trim().is_empty() {
+					return Err(held());
+				}
+				options.prompt_version =
+					Some(agent::prompt_version(Some(&value)).map_err(|_| held())?);
+			}
 			"--concurrency" =>
 				options.concurrency = parse_number::<usize>(flag, &value)?.max(1),
 			"--library" => options.library = Some(value.into()),
+			"--regression-set" => options.regression_set = Some(value),
 			"--guardrails" => options.guardrails = Some(value.into()),
 			"--grades" => options.grades = Some(value.into()),
 			"--grade-sample" => options.grade_sample = parse_number(flag, &value)?,
@@ -183,6 +222,17 @@ fn parse(args: &[String]) -> Result<Options, String> {
 	}
 	if options.dataset.is_some() == options.results.is_some() {
 		return Err("give either --dataset or --results".to_owned());
+	}
+	if (options.main_model.is_some() || options.prompt_version.is_some())
+		&& options.dataset.is_none()
+	{
+		return Err("--main-model and --prompt-version need --dataset".to_owned());
+	}
+	if options.regression_set.is_none()
+		&& (options.record.as_deref() == Some("regression")
+			|| (options.dataset.is_some() && options.baseline.is_some()))
+	{
+		options.regression_set = Some(FROM_BACKEND.to_owned());
 	}
 	Ok(options)
 }
@@ -228,23 +278,17 @@ fn apply_grades(results: &mut Results, path: &Path) -> Result<usize, String> {
 }
 
 fn grading_sample(tickets: &[TicketResult], size: usize, seed: u64) -> Vec<String> {
-	let mut replied: Vec<&TicketResult> = tickets
-		.iter()
-		.filter(|ticket| {
-			ticket
-				.record
-				.replies
-				.iter()
-				.any(|reply| reply.guardrail.is_none())
-		})
-		.collect();
+	let mut replied: Vec<&TicketResult> =
+		tickets.iter().filter(|ticket| score::replied(ticket)).collect();
 	replied.sort_by_key(|ticket| dataset::hash(seed ^ GRADE_SEED, &ticket.id));
 	let mut ids: Vec<String> = replied
-		.into_iter()
+		.iter()
 		.take(size)
+		.chain(replied.iter().filter(|ticket| ticket.regression))
 		.map(|ticket| ticket.id.clone())
 		.collect();
 	ids.sort();
+	ids.dedup();
 	ids
 }
 
@@ -287,14 +331,105 @@ fn anthropic(http: &Client, live: bool) -> Result<Anthropic, String> {
 	))
 }
 
+async fn export_text(http: &Client, run_id: Uuid) -> Result<String, String> {
+	let url = config::optional("SUPPORT_AGENT_BACKEND_URL")
+		.ok_or("SUPPORT_AGENT_BACKEND_URL is not set")?
+		.trim_end_matches('/')
+		.to_owned();
+	let token = Secret::new(
+		config::optional("SUPPORT_AGENT_TOKEN")
+			.ok_or("SUPPORT_AGENT_TOKEN is not set")?
+	);
+	let response = http
+		.get(format!("{url}{REGRESSION_EXPORT}"))
+		.header(TOKEN_HEADER, token.expose())
+		.header(RUN_HEADER, run_id.to_string())
+		.send()
+		.await
+		.map_err(|error| {
+			format!(
+				"couldn't pull the regression set: {}",
+				error.without_url()
+			)
+		})?;
+	let status = response.status();
+	if !status.is_success() {
+		return Err(format!("the regression set export answered {status}"));
+	}
+	response.text().await.map_err(|error| {
+		format!("couldn't read the regression set: {}", error.without_url())
+	})
+}
+
+async fn regression_cases(
+	http: &Client,
+	source: &str,
+	run_id: Uuid
+) -> Result<Vec<Case>, String> {
+	let mut cases = if source == FROM_BACKEND {
+		dataset::parse(&export_text(http, run_id).await?, Path::new("."))
+			.map_err(|error| format!("the regression set export: {error}"))?
+	} else {
+		dataset::load(Path::new(source))?
+	};
+	for case in &mut cases {
+		case.regression = true;
+	}
+	Ok(cases)
+}
+
+async fn check_coverage(
+	http: &Client,
+	source: &str,
+	results: &Results
+) -> Result<(), String> {
+	let cases = regression_cases(http, source, Uuid::now_v7()).await?;
+	let covered: HashSet<&str> =
+		results.tickets.iter().map(|ticket| ticket.id.as_str()).collect();
+	let missing: Vec<&str> = cases
+		.iter()
+		.map(|case| case.id.as_str())
+		.filter(|id| !covered.contains(id))
+		.collect();
+	if missing.is_empty() {
+		return Ok(());
+	}
+	Err(format!(
+		"These results are missing {} cases from the current regression set: {}. \
+		 Run the eval again with --dataset to include them.",
+		missing.len(),
+		missing.join(", ")
+	))
+}
+
 async fn replay(
 	options: &Options,
 	http: &Client,
 	path: &Path
 ) -> Result<Results, String> {
+	let run_id = Uuid::now_v7();
 	let all = dataset::load(path)?;
-	let dataset_tickets = all.len();
-	let cases = dataset::sample(all, options.sample, options.seed);
+	let scan_tickets = all.len();
+	let mut cases = dataset::sample(all, options.sample, options.seed);
+	let mut added = 0;
+	if let Some(source) = &options.regression_set {
+		let regression = regression_cases(http, source, run_id).await?;
+		let mut seen: HashSet<String> =
+			cases.iter().map(|case| case.id.clone()).collect();
+		for case in regression {
+			if seen.insert(case.id.clone()) {
+				cases.push(case);
+				added += 1;
+			} else {
+				eprintln!(
+					"Regression case {} has the same id as a scan ticket, skipping it",
+					case.id
+				);
+			}
+		}
+		eprintln!("Added {added} regression cases");
+	}
+	let dataset_tickets = scan_tickets + added;
 	let library = match &options.library {
 		Some(path) => stub::Library::load(path)?,
 		None => stub::Library::default()
@@ -303,10 +438,18 @@ async fn replay(
 		Some(path) => Guardrails::load(path)?,
 		None => Guardrails::default()
 	};
-	let (stub, ids) = stub::ReplayStub::new(&cases, library, guard, KEY_REF);
+	let prompt_version = options.prompt_version.unwrap_or(PROMPT_VERSION);
+	let main_model = options.main_model.unwrap_or(Model::Sonnet);
+	let (stub, ids) = stub::ReplayStub::new(
+		&cases,
+		library,
+		guard,
+		KEY_REF,
+		prompt_version,
+		main_model
+	);
 	let stub = Arc::new(stub);
 	let backend = Backend::stubbed(http.clone(), stub.clone());
-	let run_id = Uuid::now_v7();
 	let agent = Arc::new(Agent::new(
 		eval_config()?,
 		backend,
@@ -348,7 +491,8 @@ async fn replay(
 			record,
 			checks,
 			grade: None,
-			issue_actionable: None
+			issue_actionable: None,
+			regression: case.is_regression()
 		});
 		done += 1;
 		if done % 100 == 0 || done == total {
@@ -369,7 +513,8 @@ async fn replay(
 	}
 	Ok(Results {
 		ran_at: Utc::now(),
-		prompt_version: PROMPT_VERSION.to_owned(),
+		prompt_version: prompt_version.to_owned(),
+		main_model: Some(main_model.id().to_owned()),
 		model_client: if options.live { "live" } else { "fake" }.to_owned(),
 		models: [Model::Haiku, Model::Sonnet, Model::Opus]
 			.into_iter()
@@ -377,6 +522,7 @@ async fn replay(
 			.collect(),
 		dataset: Some(path.display().to_string()),
 		dataset_tickets,
+		regression_cases: added,
 		seed: options.seed,
 		summary: Summary::default(),
 		grading_sample: Vec::new(),
@@ -394,6 +540,15 @@ fn print_summary(results: &Results) {
 		"Prompt {} on {} tickets ({} model client)",
 		results.prompt_version, summary.tickets, results.model_client
 	);
+	if let Some(model) = &results.main_model {
+		println!("main model: {model}");
+	}
+	if results.regression_cases > 0 {
+		println!(
+			"including {} cases from the regression set",
+			results.regression_cases
+		);
+	}
 	println!("score: {}", percent(summary.score));
 	for (name, rate) in &summary.criteria {
 		println!(
@@ -483,14 +638,16 @@ fn record_body(
 	json!({
 		"kind": kind,
 		"prompt_version": results.prompt_version,
+		"main_model": results.main_model,
 		"models": results.models,
 		"ran_by": options.ran_by,
 		"dataset_tickets": results.dataset_tickets,
 		"tickets": summary.tickets,
 		"score": summary.score.unwrap_or(0.0),
 		"baseline_version": baseline.map(|baseline| baseline.prompt_version.clone()),
+		"baseline_model": baseline.and_then(|baseline| baseline.main_model.clone()),
 		"baseline_score": verdict.and_then(|verdict| verdict.baseline_score),
-		"passed": verdict.is_none_or(|verdict| verdict.failures.is_empty()),
+		"passed": verdict.is_none_or(Verdict::passed),
 		"graded": graded.then_some(summary.graded),
 		"correct": summary.correct,
 		"harmful": graded.then_some(summary.harmful),
@@ -501,7 +658,13 @@ fn record_body(
 		"by_category": by_category,
 		"by_tier": by_tier,
 		"criteria": criteria,
-		"results_url": options.results_url
+		"results_url": options.results_url,
+		"regression_case_ids": results
+			.tickets
+			.iter()
+			.filter(|ticket| ticket.regression)
+			.map(|ticket| ticket.id.as_str())
+			.collect::<Vec<_>>()
 	})
 }
 
@@ -541,6 +704,11 @@ async fn execute(options: Options) -> Result<bool, String> {
 	};
 	if options.record.is_some() && results.model_client != "live" {
 		return Err("runs with the fake model client aren't recorded".to_owned());
+	}
+	if options.dataset.is_none()
+		&& let Some(source) = &options.regression_set
+	{
+		check_coverage(&http, source, &results).await?;
 	}
 	if let Some(path) = &options.grades {
 		let applied = apply_grades(&mut results, path)?;
@@ -591,17 +759,28 @@ async fn execute(options: Options) -> Result<bool, String> {
 		record(&http, body).await?;
 		eprintln!("Recorded the run as {kind}");
 	}
-	let passed = verdict
-		.as_ref()
-		.is_none_or(|verdict| verdict.failures.is_empty());
+	let passed = verdict.as_ref().is_none_or(Verdict::passed);
 	if let Some(verdict) = &verdict {
 		if passed {
 			println!("PASS: no score fell below the baseline");
-		} else {
+		}
+		if !verdict.failures.is_empty() {
 			println!("FAIL: this version scores lower than the baseline");
 			for failure in &verdict.failures {
 				println!("  {failure}");
 			}
+		}
+		if !verdict.ungraded.is_empty() {
+			println!(
+				"INCOMPLETE: needs grades for: {}",
+				verdict.ungraded.join(", ")
+			);
+		}
+		if !verdict.baseline_ungraded.is_empty() {
+			println!(
+				"INCOMPLETE: baseline needs grades for: {}",
+				verdict.baseline_ungraded.join(", ")
+			);
 		}
 	}
 	Ok(passed)
