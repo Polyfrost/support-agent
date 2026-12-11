@@ -353,6 +353,26 @@ pub fn turn_message(view: &TurnView<'_>) -> String {
 		"<log_summary>{}</log_summary>",
 		slot("log", &log_summary)
 	);
+	if let Some(issue) = ticket
+		.get("matching_issue")
+		.filter(|issue| issue.is_object())
+	{
+		let signatures = items(issue, "signatures")
+			.iter()
+			.filter_map(Value::as_str)
+			.collect::<Vec<_>>()
+			.join(",");
+		let _ = writeln!(
+			out,
+			"<matching_issue repo=\"{}\" number=\"{}\" state=\"{}\" \
+			 signatures=\"{}\">{}</matching_issue>",
+			attr(&text(issue, "repo")),
+			text(issue, "number"),
+			text(issue, "state"),
+			attr(&signatures),
+			slot("github", &text(issue, "title"))
+		);
+	}
 	out.push_str("<attachments>\n");
 	attachments(ticket, &mut out);
 	out.push_str("</attachments>\n");
