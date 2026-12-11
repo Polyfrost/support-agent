@@ -22,7 +22,7 @@ Set these, then start `target/release/support-agent`.
 | `SUPPORT_AGENT_ANTHROPIC_URL` | no | Defaults to `https://api.anthropic.com` |
 | `SUPPORT_AGENT_CONCURRENCY` | no | Turns running at once. Defaults to 4 |
 | `SUPPORT_AGENT_PERSONAS` | no | Path to a JSON file mapping persona names to a style line |
-| `SUPPORT_AGENT_LINK_APPROVAL_TIMEOUT` | no | Wording used in the prompt. Defaults to `10 minutes` |
+| `SUPPORT_AGENT_LINK_APPROVAL_TIMEOUT` | no | Link approval wait used in the prompt when the backend doesn't send one with the turn. Defaults to `10 minutes` |
 | `SUPPORT_AGENT_OPUS_EFFORT` | no | `low`, `medium`, `high`, `xhigh` or `max`. Defaults to `high` |
 | `SUPPORT_AGENT_KEEPALIVE` | no | `off` stops the prompt cache refreshes |
 | `SUPPORT_AGENT_WORK_POLL_SECS` | no | How often to check for missed work. Defaults to 300, minimum 30 |

@@ -76,6 +76,21 @@ fn index(articles: Option<&Value>, macros: Option<&Value>) -> String {
 	sections.join("\n\n")
 }
 
+fn duration_words(secs: u64) -> String {
+	let (count, unit) = match secs {
+		0 => (0, "second"),
+		_ if secs.is_multiple_of(86_400) => (secs / 86_400, "day"),
+		_ if secs.is_multiple_of(3_600) => (secs / 3_600, "hour"),
+		_ if secs.is_multiple_of(60) => (secs / 60, "minute"),
+		_ => (secs, "second")
+	};
+	if count == 1 {
+		format!("1 {unit}")
+	} else {
+		format!("{count} {unit}s")
+	}
+}
+
 pub struct Agent {
 	pub config: Config,
 	pub backend: Backend,
@@ -95,9 +110,7 @@ impl Agent {
 		anthropic: Anthropic,
 		run_id: Uuid
 	) -> Self {
-		let system = SYSTEM
-			.trim_end()
-			.replace("{{link_approval_timeout}}", &config.link_approval_timeout);
+		let system = SYSTEM.trim_end().to_owned();
 		Self {
 			config,
 			backend,
@@ -113,7 +126,14 @@ impl Agent {
 
 	pub fn tools(&self) -> &Value { &self.tools }
 
-	pub fn system_blocks(&self, persona: Option<&str>) -> Value {
+	pub fn system_blocks(
+		&self,
+		persona: Option<&str>,
+		link_approval_timeout_secs: Option<u64>
+	) -> Value {
+		let timeout = link_approval_timeout_secs
+			.map_or_else(|| self.config.link_approval_timeout.clone(), duration_words);
+		let system = self.system.replace("{{link_approval_timeout}}", &timeout);
 		let name = persona
 			.map(str::trim)
 			.filter(|name| !name.is_empty())
@@ -129,9 +149,9 @@ impl Agent {
 			.map(|library| library.clone())
 			.unwrap_or_default();
 		let stable = if library.is_empty() {
-			self.system.clone()
+			system
 		} else {
-			format!("{}\n\n{library}", self.system)
+			format!("{system}\n\n{library}")
 		};
 		json!([
 			{ "type": "text", "text": stable, "cache_control": { "type": "ephemeral" } },

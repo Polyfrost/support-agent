@@ -83,7 +83,9 @@ struct Started {
 	models: Vec<String>,
 	#[serde(default)]
 	pacing_step: u8,
-	budget: Budget
+	budget: Budget,
+	#[serde(default)]
+	link_approval_timeout_secs: Option<u64>
 }
 
 struct Turn<'a> {
@@ -95,6 +97,7 @@ struct Turn<'a> {
 	budget_tokens: u64,
 	used_tokens: u64,
 	over_budget_calls: u32,
+	link_approval_timeout_secs: Option<u64>,
 	deadline: Instant,
 	highest: Option<Model>,
 	delivery: Option<String>,
@@ -792,7 +795,9 @@ impl Turn<'_> {
 			opus_on: self.opus()
 		};
 		let persona = ticket.get("persona").and_then(Value::as_str);
-		let system = self.agent.system_blocks(persona);
+		let system = self
+			.agent
+			.system_blocks(persona, self.link_approval_timeout_secs);
 		let mut messages =
 			vec![json!({ "role": "user", "content": render::turn_message(&view) })];
 		let mut budget_noted = false;
@@ -1004,6 +1009,7 @@ pub async fn run(agent: Arc<Agent>, ticket_id: Uuid) -> Disposition {
 		budget_tokens: started.budget.tokens,
 		used_tokens: 0,
 		over_budget_calls: 0,
+		link_approval_timeout_secs: started.link_approval_timeout_secs,
 		deadline: Instant::now() + TURN_LIMIT,
 		highest: None,
 		delivery: None,
