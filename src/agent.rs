@@ -17,7 +17,13 @@ use crate::{
 };
 
 pub const PROMPT_VERSION: &str = "agent-v3-2026-12-11";
+const PREVIOUS_PROMPT_VERSION: &str = "agent-v2-2026-12-08";
 const SYSTEM: &str = include_str!("prompts/system.txt");
+const PREVIOUS_SYSTEM: &str = include_str!("prompts/system-previous.txt");
+const PROMPTS: [(&str, &str); 2] = [
+	(PROMPT_VERSION, SYSTEM),
+	(PREVIOUS_PROMPT_VERSION, PREVIOUS_SYSTEM)
+];
 const PERSONA: &str = include_str!("prompts/persona.txt");
 pub const CLASSIFY: &str = include_str!("prompts/classify.txt");
 pub const DIGEST: &str = include_str!("prompts/digest.txt");
@@ -76,6 +82,26 @@ fn index(articles: Option<&Value>, macros: Option<&Value>) -> String {
 	sections.join("\n\n")
 }
 
+pub fn prompt_version(requested: Option<&str>) -> Result<&'static str, &str> {
+	let Some(requested) = requested.map(str::trim).filter(|text| !text.is_empty())
+	else {
+		return Ok(PREVIOUS_PROMPT_VERSION);
+	};
+	PROMPTS
+		.iter()
+		.find(|(version, _)| *version == requested)
+		.map(|(version, _)| *version)
+		.ok_or(requested)
+}
+
+fn system_text(version: &str) -> &'static str {
+	PROMPTS
+		.iter()
+		.find(|(known, _)| *known == version)
+		.map_or(SYSTEM, |(_, text)| text)
+		.trim_end()
+}
+
 fn duration_words(secs: u64) -> String {
 	let (count, unit) = match secs {
 		0 => (0, "second"),
@@ -98,7 +124,6 @@ pub struct Agent {
 	pub keepalive: KeepAlive,
 	pub digests: Mutex<HashMap<String, String>>,
 	pub run_id: Uuid,
-	system: String,
 	library: RwLock<String>,
 	tools: Value
 }
@@ -110,7 +135,6 @@ impl Agent {
 		anthropic: Anthropic,
 		run_id: Uuid
 	) -> Self {
-		let system = SYSTEM.trim_end().to_owned();
 		Self {
 			config,
 			backend,
@@ -118,7 +142,6 @@ impl Agent {
 			keepalive: KeepAlive::default(),
 			digests: Mutex::new(HashMap::new()),
 			run_id,
-			system,
 			library: RwLock::default(),
 			tools: tools::definitions()
 		}
@@ -128,12 +151,13 @@ impl Agent {
 
 	pub fn system_blocks(
 		&self,
+		prompt_version: &str,
 		persona: Option<&str>,
 		link_approval_timeout_secs: Option<u64>
 	) -> Value {
 		let timeout = link_approval_timeout_secs
 			.map_or_else(|| self.config.link_approval_timeout.clone(), duration_words);
-		let system = self.system.replace("{{link_approval_timeout}}", &timeout);
+		let system = system_text(prompt_version).replace("{{link_approval_timeout}}", &timeout);
 		let name = persona
 			.map(str::trim)
 			.filter(|name| !name.is_empty())

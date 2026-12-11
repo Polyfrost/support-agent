@@ -55,6 +55,15 @@ impl Model {
 		}
 	}
 
+	pub fn from_name(name: &str) -> Option<Self> {
+		let name = name.trim();
+		Self::from_tier(name).or_else(|| {
+			[Self::Haiku, Self::Sonnet, Self::Opus]
+				.into_iter()
+				.find(|model| model.id() == name)
+		})
+	}
+
 	fn prices(self, prompt_tokens: u64) -> Prices {
 		match self {
 			Self::Haiku if prompt_tokens > HAIKU_LONG_PROMPT => Prices {

@@ -11,6 +11,7 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::{
+	agent::PROMPT_VERSION,
 	backend::{CallFailure, Stub, ToolError},
 	eval::{dataset::Case, guard::Guardrails},
 	tools::BACKEND_TOOLS
@@ -414,7 +415,8 @@ impl ReplayStub {
 			"key_ref": self.key_ref,
 			"models": ["haiku", "sonnet", "opus"],
 			"pacing_step": 0,
-			"budget": { "tokens": TURN_TOKENS, "log_bytes": TURN_LOG_BYTES }
+			"budget": { "tokens": TURN_TOKENS, "log_bytes": TURN_LOG_BYTES },
+			"prompt_version": PROMPT_VERSION
 		}))
 	}
 
