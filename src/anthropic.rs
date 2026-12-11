@@ -1,4 +1,4 @@
-use std::{collections::HashMap, time::Duration};
+use std::{collections::HashMap, sync::Arc, time::Duration};
 
 use reqwest::{Client, StatusCode, header::HeaderMap};
 use serde::Deserialize;
@@ -202,15 +202,34 @@ fn retryable(status: StatusCode) -> bool {
 	)
 }
 
+pub trait FakeModel: Send + Sync {
+	fn create(&self, body: &Value) -> Result<Message, CallError>;
+}
+
 pub struct Anthropic {
 	http: Client,
 	base: String,
-	keys: HashMap<String, Secret>
+	keys: HashMap<String, Secret>,
+	fake: Option<Arc<dyn FakeModel>>
 }
 
 impl Anthropic {
 	pub fn new(http: Client, base: String, keys: HashMap<String, Secret>) -> Self {
-		Self { http, base, keys }
+		Self {
+			http,
+			base,
+			keys,
+			fake: None
+		}
+	}
+
+	pub fn faked(http: Client, key_ref: &str, fake: Arc<dyn FakeModel>) -> Self {
+		Self {
+			http,
+			base: String::new(),
+			keys: HashMap::from([(key_ref.to_owned(), Secret::new(String::new()))]),
+			fake: Some(fake)
+		}
 	}
 
 	pub fn has_key(&self, key_ref: &str) -> bool { self.keys.contains_key(key_ref) }
@@ -225,6 +244,9 @@ impl Anthropic {
 			.keys
 			.get(key_ref)
 			.ok_or_else(|| CallError::UnknownKey(key_ref.to_owned()))?;
+		if let Some(fake) = &self.fake {
+			return fake.create(body);
+		}
 		let url = format!("{}/v1/messages", self.base);
 		let mut failures = 0;
 		let mut rate_waits = 0;

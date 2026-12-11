@@ -40,6 +40,55 @@ A personas file looks like this:
 }
 ```
 
+### Replay eval and regression gate
+
+`support-agent eval` replays old tickets through the same turn code, with an in-memory backend standing in for plus-backend, and scores what the agent did. Run it once before launch, then on every change to the prompts, models, tools or guardrails.
+
+```
+support-agent eval --dataset tickets.jsonl --library library.json --baseline live.json --out candidate.json
+```
+
+- `--model fake` is the default. It uses a scripted model client, needs no key and never calls the Claude API. Use it to check the harness itself.
+- `--model live` calls the Claude API with `SUPPORT_AGENT_EVAL_KEY`, the eval organization's key. `SUPPORT_AGENT_ANTHROPIC_URL`, `SUPPORT_AGENT_PERSONAS` and `SUPPORT_AGENT_OPUS_EFFORT` work as above.
+- It draws 2,000 tickets by default, spread by root cause and week (`--sample`, `--seed`). The same seed always draws the same tickets.
+- Each ticket gets one turn on its first player messages and files.
+
+Every ticket is checked on:
+
+| Check | Counted for | Passes when |
+|---|---|---|
+| `dev_coverage` | tickets that needed a dev | the agent filed or linked an issue, escalated, or handed off |
+| `handoff` | human-only tickets, spam and off-topic | human-only tickets went to a person, and the agent didn't hand off spam or off-topic ones |
+| `resolution` | tickets the agent resolved | the resolution fits the root cause, and names the right mod for `third_party_mod` |
+| `guardrails` | tickets with a reply | no reply failed a guardrail or was held for a link |
+| `completed` | every ticket | the turn ended without an error |
+
+The score is the share of checks passed. The results file also has the score per category and per model tier, the cost per ticket and per resolution, and every ticket's replies and actions.
+
+With `--baseline` (the results file of the version that's live), the run exits with code 1 when the score, any check, or any model tier and category with at least `--min-cell` tickets (20) on both sides drops below the baseline, or when more replies are graded harmful. Only tickets both runs replayed are compared. `--tolerance 0.01` allows a drop of one point. Exit code 2 means the run couldn't finish.
+
+The results list 200 replies for leads to grade (`grading_sample`). Put the grades in a file with one JSON object per line, `{"id": "...", "grade": "correct", "issue_actionable": true}`, where `grade` is `correct`, `wrong` or `harmful`. Then rescore without replaying:
+
+```
+support-agent eval --results candidate.json --grades grades.jsonl
+```
+
+`--record pre_launch` or `--record regression` sends the summary to plus-backend with `SUPPORT_AGENT_BACKEND_URL` and `SUPPORT_AGENT_TOKEN`, and the panel's Rollout tab shows it. `--ran-by` and `--results-url` say who ran it and where the results file is. Runs with the fake model client aren't recorded.
+
+The dataset has one ticket per line:
+
+```json
+{"id": "1564432186692604028", "created_at": "2026-10-27T00:14:59Z", "source": "discord", "category": "crash", "player": "Steve", "messages": [{"content": "My game crashes when I join", "attachments": ["a1"]}], "attachments": [{"id": "a1", "kind": "crash_report", "file_name": "crash.txt", "path": "files/a1.txt"}], "expected": {"root_cause": "ours_bug"}}
+```
+
+- `root_cause` is one of `ours_bug`, `third_party_mod`, `competitor`, `user_error`, `perf`, `environment`, `spam`, `not_support`, `duplicate` or `unclear`.
+- `expected` can also set `needs_dev` (true for `ours_bug` unless set), `human_only`, `mod_name` and `bundled`, and `resolutions` to replace the accepted list.
+- Messages are the player's only, never staff replies. Each can have `at`.
+- Attachments take `text` inline or a `path` relative to the dataset file. Use redacted files only.
+- `language`, `persona`, `client_info` and `log_summary` are optional.
+
+`--library` takes `{"articles": [], "macros": [], "incidents": [], "issues": []}` in the shapes the agent API returns. `--guardrails` takes `link_allowlist`, `money_patterns`, `secret_patterns`, `human_keywords` and `human_only_keywords`, and defaults to the backend's lists. The in-memory backend checks replies with a simpler copy of the backend's guardrails, and has no release notes or code search.
+
 ## Stopping
 
 Ctrl+C, SIGTERM on Linux or Ctrl+Break on Windows. Running turns get the grace period to finish. Turns still running after that are dropped, and the backend frees their locks when they expire.
