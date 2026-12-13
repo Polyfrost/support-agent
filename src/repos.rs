@@ -10,7 +10,7 @@ use std::{
 use tokio::{
 	io::AsyncReadExt,
 	process::Command,
-	sync::{Mutex, watch},
+	sync::{Mutex, OwnedMutexGuard, watch},
 	time::{sleep, timeout}
 };
 use uuid::Uuid;
@@ -25,7 +25,7 @@ const WARM_EVERY: Duration = Duration::from_mins(30);
 const KEEP_WARM: Duration = Duration::from_hours(72);
 const EVICT_AFTER: Duration = Duration::from_hours(14 * 24);
 const SEARCH_LINES: usize = 200;
-const LINE_CHARS: usize = 300;
+pub const LINE_CHARS: usize = 300;
 const READ_LINES: u64 = 500;
 const FIND_FILES: usize = 200;
 const OUTPUT_CAP: usize = 4 * 1024 * 1024;
@@ -183,11 +183,15 @@ impl Repos {
 	}
 
 	/// The local checkout of `repo`, cloned or fetched first when needed.
-	async fn checkout(&self, repo: &str) -> Result<PathBuf, String> {
+	/// The guard keeps the warmer from resetting or evicting the checkout
+	/// while the caller reads it.
+	async fn checkout(
+		&self,
+		repo: &str
+	) -> Result<(PathBuf, OwnedMutexGuard<()>), String> {
 		let repo = normalize(repo)
 			.ok_or("repo must be owner/name, such as Polyfrost/OneConfig")?;
-		let lock = self.lock(&repo);
-		let _held = lock.lock().await;
+		let held = self.lock(&repo).lock_owned().await;
 		let dir = self.root.join(&repo);
 		let marker = dir.join(".git").join(FETCHED);
 		if marker.is_file() {
@@ -203,7 +207,7 @@ impl Repos {
 			self.clone_repo(&repo, &dir).await?;
 		}
 		stamp(&dir.join(".git").join(USED));
-		Ok(dir)
+		Ok((dir, held))
 	}
 
 	/// Clones into a fresh folder next to `dir` and moves it into place only
@@ -258,7 +262,7 @@ impl Repos {
 		query: &str,
 		path: Option<&str>
 	) -> Result<String, String> {
-		let dir = self.checkout(repo).await?;
+		let (dir, _held) = self.checkout(repo).await?;
 		let mut args = vec![
 			"grep",
 			"-n",
@@ -295,7 +299,7 @@ impl Repos {
 	}
 
 	pub async fn find(&self, repo: &str, name: &str) -> Result<String, String> {
-		let dir = self.checkout(repo).await?;
+		let (dir, _held) = self.checkout(repo).await?;
 		let needle = name.to_lowercase();
 		let files = git(&dir, &["ls-files"], GIT_LIMIT).await?;
 		let hits: Vec<&str> = files
@@ -318,7 +322,7 @@ impl Repos {
 		from: Option<u64>,
 		to: Option<u64>
 	) -> Result<String, String> {
-		let dir = self.checkout(repo).await?;
+		let (dir, _held) = self.checkout(repo).await?;
 		// `git show` reads from the commit, so a path can't reach outside the repo.
 		let Output { text, cut } = git(
 			&dir,

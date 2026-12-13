@@ -22,7 +22,7 @@ use tokio::{process::Command, task, time::timeout};
 use uuid::Uuid;
 use zip::ZipArchive;
 
-use crate::repos::{age, clip};
+use crate::repos::{LINE_CHARS, age, clip};
 
 pub const USER_AGENT: &str = "Polyfrost-support-agent";
 const MODRINTH: &str = "https://api.modrinth.com/v2";
@@ -393,6 +393,17 @@ fn read_file(jar: &Path, path: &str, from: usize) -> Result<String, String> {
 				similar.join(", ")
 			)
 		});
+	};
+	// Minified JSON is one long line that `clip` would cut.
+	let text = if path.ends_with(".json")
+		&& text.lines().any(|line| line.chars().count() > LINE_CHARS)
+	{
+		serde_json::from_str::<Value>(&text)
+			.ok()
+			.and_then(|json| serde_json::to_string_pretty(&json).ok())
+			.unwrap_or(text)
+	} else {
+		text
 	};
 	let total = text.lines().count();
 	let from = from.max(1);
@@ -813,14 +824,15 @@ impl Mods {
 		path: &str,
 		from: Option<u64>
 	) -> Result<String, String> {
-		let (jar, _) = self.jar(source).await?;
+		let (jar, label) = self.jar(source).await?;
 		let path = path.to_owned();
 		let from = from
 			.and_then(|from| usize::try_from(from).ok())
 			.unwrap_or(1);
-		task::spawn_blocking(move || read_file(&jar, &path, from))
+		let body = task::spawn_blocking(move || read_file(&jar, &path, from))
 			.await
-			.map_err(|error| error.to_string())?
+			.map_err(|error| error.to_string())??;
+		Ok(format!("{label}\n{body}"))
 	}
 
 	pub async fn decompile(
@@ -830,7 +842,7 @@ impl Mods {
 	) -> Result<String, String> {
 		let class = class_path(class)
 			.ok_or("class must be a class name such as com.example.mixin.FooMixin")?;
-		let (jar, _) = self.jar(source).await?;
+		let (jar, label) = self.jar(source).await?;
 		let wanted = class.clone();
 		let files = task::spawn_blocking(move || class_files(&jar, &wanted))
 			.await
@@ -844,7 +856,7 @@ impl Mods {
 				.and_then(|(_, bytes)| signatures(bytes))
 				.unwrap_or_default();
 			return Ok(format!(
-				"The decompiler isn't set up here, so this is only the class's \
+				"{label}\nThe decompiler isn't set up here, so this is only the class's \
 				 shape.\n{shape}"
 			));
 		};
@@ -853,7 +865,7 @@ impl Mods {
 		if let Err(error) = fs::remove_dir_all(&dir) {
 			tracing::warn!(dir = %dir.display(), %error, "couldn't remove a decompiler folder");
 		}
-		result
+		result.map(|body| format!("{label}\n{body}"))
 	}
 }
 

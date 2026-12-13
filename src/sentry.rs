@@ -138,7 +138,11 @@ fn scrub(text: &str) -> String {
 fn short(text: &str) -> String {
 	let text = scrub(text);
 	if text.chars().count() > VALUE_CHARS {
-		format!("{}…", text.chars().take(VALUE_CHARS).collect::<String>())
+		let cut: String = text.chars().take(VALUE_CHARS).collect();
+		// Drops the word the cut split, so a half email or token the backend's
+		// redaction rules can't recognize never reaches the model.
+		let kept = cut.rfind(char::is_whitespace).map_or("", |end| &cut[..end]);
+		format!("{}…", kept.trim_end())
 	} else {
 		text
 	}
@@ -471,7 +475,15 @@ impl Sentry {
 mod tests {
 	use serde_json::json;
 
-	use super::{event_lines, scrub, tag_allowed};
+	use super::{VALUE_CHARS, event_lines, scrub, short, tag_allowed};
+
+	#[test]
+	fn cut_drops_the_split_word() {
+		let text = format!("{} (bob@example.com)", "a".repeat(VALUE_CHARS - 10));
+		let out = short(&text);
+		assert!(!out.contains("bob"), "{out}");
+		assert!(out.ends_with('…'));
+	}
 
 	#[test]
 	fn personal_data_is_masked() {
