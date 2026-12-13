@@ -3,11 +3,17 @@ use std::{
 	env,
 	fmt,
 	fs,
+	path::PathBuf,
 	time::Duration
 };
 
 use thiserror::Error;
 use uuid::Uuid;
+
+use crate::{
+	persona::{self, Persona},
+	sentry::SentryConfig
+};
 
 #[derive(Debug, Error)]
 pub enum ConfigError {
@@ -39,13 +45,17 @@ pub struct Config {
 	pub keys: HashMap<String, Secret>,
 	pub anthropic_url: String,
 	pub concurrency: usize,
-	pub personas: HashMap<String, String>,
+	pub personas: HashMap<String, Persona>,
 	pub link_approval_timeout: String,
 	pub opus_effort: String,
 	pub keepalive: bool,
 	pub work_poll: Duration,
 	pub shutdown_grace: Duration,
-	pub tickets: Option<HashSet<Uuid>>
+	pub tickets: Option<HashSet<Uuid>>,
+	pub repos_dir: PathBuf,
+	pub mods_dir: PathBuf,
+	pub decompiler: Option<PathBuf>,
+	pub sentry: Option<SentryConfig>
 }
 
 const EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
@@ -142,16 +152,43 @@ fn parse_keys(raw: &str) -> Result<HashMap<String, Secret>, ConfigError> {
 	Ok(keys)
 }
 
-pub fn load_personas() -> Result<HashMap<String, String>, ConfigError> {
+pub fn load_personas() -> Result<HashMap<String, Persona>, ConfigError> {
 	let Some(path) = optional("SUPPORT_AGENT_PERSONAS") else {
 		return Ok(HashMap::new());
 	};
 	let text = fs::read_to_string(&path).map_err(|error| {
 		ConfigError::Invalid("SUPPORT_AGENT_PERSONAS", error.to_string())
 	})?;
-	serde_json::from_str(&text).map_err(|error| {
-		ConfigError::Invalid("SUPPORT_AGENT_PERSONAS", error.to_string())
-	})
+	persona::parse(&text)
+		.map_err(|error| ConfigError::Invalid("SUPPORT_AGENT_PERSONAS", error))
+}
+
+fn sentry() -> Result<Option<SentryConfig>, ConfigError> {
+	let Some(token) = optional("SUPPORT_AGENT_SENTRY_TOKEN") else {
+		return Ok(None);
+	};
+	let org = optional("SUPPORT_AGENT_SENTRY_ORG")
+		.ok_or(ConfigError::Missing("SUPPORT_AGENT_SENTRY_ORG"))?;
+	if !org
+		.chars()
+		.all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+	{
+		return Err(ConfigError::Invalid(
+			"SUPPORT_AGENT_SENTRY_ORG",
+			"expected an organization slug".to_owned()
+		));
+	}
+	let url = optional("SUPPORT_AGENT_SENTRY_URL")
+		.unwrap_or_else(|| "https://sentry.io".to_owned());
+	let url = url
+		.trim_end_matches('/')
+		.trim_end_matches("/api/0")
+		.to_owned();
+	Ok(Some(SentryConfig {
+		url,
+		org,
+		token: Secret::new(token)
+	}))
 }
 
 impl Config {
@@ -197,7 +234,15 @@ impl Config {
 				"SUPPORT_AGENT_SHUTDOWN_GRACE_SECS",
 				60
 			)?),
-			tickets: tickets()?
+			tickets: tickets()?,
+			repos_dir: PathBuf::from(
+				optional("SUPPORT_AGENT_REPOS_DIR").unwrap_or_else(|| "repos".to_owned())
+			),
+			mods_dir: PathBuf::from(
+				optional("SUPPORT_AGENT_MODS_DIR").unwrap_or_else(|| "mods".to_owned())
+			),
+			decompiler: optional("SUPPORT_AGENT_DECOMPILER").map(PathBuf::from),
+			sentry: sentry()?
 		})
 	}
 }

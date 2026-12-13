@@ -21,24 +21,37 @@ Set these, then start `target/release/support-agent`.
 | `SUPPORT_AGENT_KEYS` | yes | Claude API keys as `key_ref=key` pairs separated by commas. The backend picks the `key_ref` for each turn |
 | `SUPPORT_AGENT_ANTHROPIC_URL` | no | Defaults to `https://api.anthropic.com` |
 | `SUPPORT_AGENT_CONCURRENCY` | no | Turns running at once. Defaults to 4 |
-| `SUPPORT_AGENT_PERSONAS` | no | Path to a JSON file mapping persona names to a style line |
+| `SUPPORT_AGENT_PERSONAS` | no | Path to a JSON file of personas. See below |
 | `SUPPORT_AGENT_LINK_APPROVAL_TIMEOUT` | no | Link approval wait used in the prompt when the backend doesn't send one with the turn. Defaults to `10 minutes` |
 | `SUPPORT_AGENT_OPUS_EFFORT` | no | `low`, `medium`, `high`, `xhigh` or `max`. Defaults to `high` |
 | `SUPPORT_AGENT_KEEPALIVE` | no | `off` stops the prompt cache refreshes |
 | `SUPPORT_AGENT_WORK_POLL_SECS` | no | How often to check for missed work. Defaults to 300, minimum 30 |
 | `SUPPORT_AGENT_SHUTDOWN_GRACE_SECS` | no | How long running turns get to finish on shutdown. Defaults to 60 |
 | `SUPPORT_AGENT_TICKETS` | no | Ticket ids separated by commas. When set, the agent works only on these tickets and ignores the rest. Meant for test servers |
+| `SUPPORT_AGENT_REPOS_DIR` | no | Where public GitHub repos are cloned for the code tools. Defaults to `repos`. Needs `git` on the path |
+| `SUPPORT_AGENT_MODS_DIR` | no | Where third-party mod jars are cached for the mod tools. Defaults to `mods` |
+| `SUPPORT_AGENT_DECOMPILER` | no | Path to a Vineflower jar for `decompile_class`. Needs `java` on the path. Without it the tool returns only the class's fields and methods |
+| `SUPPORT_AGENT_SENTRY_TOKEN` | no | A Sentry auth token with read access to issues and events. Without it the Sentry tools tell the model they aren't set up |
+| `SUPPORT_AGENT_SENTRY_ORG` | with the token | The Sentry organization slug |
+| `SUPPORT_AGENT_SENTRY_URL` | no | Defaults to `https://sentry.io` |
 | `SUPPORT_AGENT_LOG` | no | Log filter, for example `support_agent=debug,info`. Defaults to `info` |
 
-Keys and the token are never logged. Keep them in your service manager's secret store, not in a file next to the binary.
+Keys and tokens are never logged. Keep them in your service manager's secret store, not in a file next to the binary.
 
 A personas file looks like this:
 
 ```json
 {
-	"Frost": "Friendly and brief. Uses the player's name once."
+	"Frost": {
+		"style": "Friendly and brief.",
+		"rules": "Optional. Replaces the built-in style rules.",
+		"examples": "/etc/support-agent/frost-examples.jsonl"
+	},
+	"Support A": "Friendly and brief. Uses the player's name once."
 }
 ```
+
+A persona is a style line, or an object with `style`, `rules` and `examples`. `rules` replaces the built-in style rules in `src/prompts/style.txt`. `examples` is a JSONL file of past replies, one `{"q": "what the player said", "a": "the reply"}` per line (`a` can be a list). Each turn gets the 8 most similar ones. A persona without rules or examples uses Frost's, and Frost without them uses the built-in style.
 
 ### Replay eval and regression gate
 
@@ -90,6 +103,22 @@ The dataset has one ticket per line:
 - `language`, `persona`, `client_info`, `log_summary` and `matching_issue` (in the agent ticket API's shape) are optional.
 
 `--library` takes `{"articles": [], "macros": [], "incidents": [], "issues": []}` in the shapes the agent API returns. `--guardrails` takes `link_allowlist`, `money_patterns`, `secret_patterns`, `human_keywords` and `human_only_keywords`, and defaults to the backend's lists. The in-memory backend checks replies with a simpler copy of the backend's guardrails, and has no release notes or code search.
+
+## Code tools
+
+`search_code`, `find_files` and `read_code` work on any public GitHub repo. The agent clones a repo on first use (shallow, default branch), fetches it again when it's over 30 minutes old, keeps repos used in the last 3 days fetched in the background, and deletes repos unused for 14 days.
+
+## Spark profiles
+
+`read_spark` downloads a spark profile from bytebin (at most 30 MB) and decodes it in process. It returns the platform, mods, system and JVM memory/GC flags, the render or server thread's cost per mod, top self and total frames, render passes, mixin hooks, whether the capture was taken in the menu or lobby instead of a world, and known problems: fast-path hooks that only ran the original method (often an optimisation turned off by another mod) and GL calls that carry a stall. It follows the spark-analyzer skill's script; `src/spark.rs` has a test against a real profile in `tests/fixtures`.
+
+## Sentry
+
+`search_sentry` searches the organization's issues from the last 30 days and `read_sentry_issue` reads an issue's latest event. Only crash facts reach the model: the exception, in-app frames, version-style tags and first and last release. User, IP, request, breadcrumbs and extra data are dropped, and home-folder names and email addresses are masked.
+
+## Mod jars
+
+`inspect_mod`, `read_mod_file` and `decompile_class` read a third-party mod's jar, picked by Modrinth project and optional Minecraft version, loader and mod version, or by a direct `cdn.modrinth.com` or GitHub release link. Jars are at most 60 MB, are only unzipped and read (never loaded or run), and are deleted 14 days after their last use. Player-uploaded jars aren't supported: the backend gives the agent attachment text only.
 
 ## Stopping
 

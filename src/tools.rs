@@ -3,6 +3,19 @@ use uuid::Uuid;
 
 pub const USE_OPUS: &str = "use_opus";
 
+/// Tools the worker runs itself instead of routing to the backend.
+pub const LOCAL_TOOLS: &[&str] = &[
+	"search_code",
+	"find_files",
+	"read_code",
+	"read_spark",
+	"search_sentry",
+	"read_sentry_issue",
+	"inspect_mod",
+	"read_mod_file",
+	"decompile_class"
+];
+
 pub const BACKEND_TOOLS: &[&str] = &[
 	"start_support_agent_turn",
 	"end_support_agent_turn",
@@ -19,8 +32,9 @@ pub const BACKEND_TOOLS: &[&str] = &[
 	"get_support_agent_macro",
 	"support_agent_release_notes",
 	"support_agent_search_issues",
-	"support_agent_search_code",
-	"support_agent_read_code",
+	"support_agent_issues",
+	"support_agent_findings",
+	"support_agent_write_findings",
 	"support_agent_reply",
 	"support_agent_note",
 	"update_support_agent_ticket",
@@ -59,6 +73,20 @@ fn object(properties: &Value, required: &[&str]) -> Value {
 	})
 }
 
+/// The fields that pick a mod jar, plus `extra`.
+fn jar_fields(extra: &Value) -> Value {
+	let mut fields = json!({
+		"mod": {"type": "string", "description": "A Modrinth project slug or id, or a cdn.modrinth.com or GitHub release download link."},
+		"mc_version": {"type": "string", "description": "The player's Minecraft version, such as 1.21.4."},
+		"loader": {"type": "string", "description": "fabric, quilt, forge or neoforge."},
+		"version": {"type": "string", "description": "The mod's version number from the player's log. Leave out for the newest."}
+	});
+	if let (Some(fields), Some(extra)) = (fields.as_object_mut(), extra.as_object()) {
+		fields.extend(extra.clone());
+	}
+	fields
+}
+
 fn tool(name: &str, description: &str, schema: Value) -> Value {
 	let mut tool = json!({ "name": name, "description": description });
 	tool["input_schema"] = schema;
@@ -92,9 +120,10 @@ pub fn definitions() -> Value {
 		tool(
 			"read_log",
 			"Read lines of a log or crash report attached to this ticket. Give a line \
-			 range, a search, or both. At most 2,000 lines per call. Every call counts \
-			 against the turn's reading budget, so ask for the lines you need, never \
-			 the whole file.",
+			 range, a search, or both. At most 2,000 lines per call. Use it whenever \
+			 the digest and slices don't settle the cause: the lines around an error, \
+			 the mod list, mixin warnings before a crash. Every call counts against the \
+			 turn's reading budget, so prefer a range or search over the whole file.",
 			object(
 				&json!({
 					"attachment_id": {"type": "string", "description": "The file's id from <attachments>."},
@@ -163,19 +192,35 @@ pub fn definitions() -> Value {
 		),
 		tool(
 			"search_code",
-			"Search a public Polyfrost repo's code on its default branch, to help find \
-			 a root cause.",
+			"Search any public GitHub repo's code on its default branch: Polyfrost \
+			 mods, their dependencies, other mods in the player's log, loaders. \
+			 Case-insensitive, plain text. Use it to check a stack frame or a setting \
+			 against the source.",
 			object(
 				&json!({
-					"repo": {"type": "string", "description": "owner/name."},
-					"q": {"type": "string", "description": "Search words or a symbol."}
+					"repo": {"type": "string", "description": "owner/name, such as Polyfrost/OneConfig or CaffeineMC/sodium."},
+					"q": {"type": "string", "description": "Text or a symbol to find."},
+					"path": {"type": "string", "description": "Only search under this path or glob, such as src/main or *.java."}
 				}),
 				&["repo", "q"]
 			)
 		),
 		tool(
+			"find_files",
+			"List files in a public GitHub repo whose path contains some text, such as \
+			 a class name.",
+			object(
+				&json!({
+					"repo": {"type": "string", "description": "owner/name."},
+					"name": {"type": "string", "description": "Part of the file path."}
+				}),
+				&["repo", "name"]
+			)
+		),
+		tool(
 			"read_code",
-			"Read lines of a file in a public Polyfrost repo on its default branch.",
+			"Read lines of a file in a public GitHub repo on its default branch, at \
+			 most 500 lines a call.",
 			object(
 				&json!({
 					"repo": {"type": "string", "description": "owner/name."},
@@ -184,6 +229,109 @@ pub fn definitions() -> Value {
 					"to": {"type": "integer", "minimum": 1}
 				}),
 				&["repo", "path"]
+			)
+		),
+		tool(
+			"read_spark",
+			"Analyse a spark profiler link (spark.lucko.me or bytebin.lucko.me). Use it \
+			 on any FPS, lag, stutter or TPS ticket that has a spark link, before \
+			 asking for anything else. Returns the platform, mods, system and JVM \
+			 flags, the render or server thread's top frames, cost per mod, render \
+			 passes, whether the capture was taken in the main menu or lobby instead of \
+			 in a world, and known problems such as a mod's optimisation turned off by \
+			 another mod (PASS-THROUGH). The figures are evidence for you, not text to \
+			 paste to the player.",
+			object(
+				&json!({"url": {"type": "string", "description": "The spark link, such as https://spark.lucko.me/AbCd1234."}}),
+				&["url"]
+			)
+		),
+		tool(
+			"search_sentry",
+			"Search Polyfrost's Sentry crash reports from the last 30 days. Use it on a \
+			 crash before asking the player for logs: an exception class, a mod id or a \
+			 message often finds the same crash with its affected versions. Returns up \
+			 to 10 issues with counts, first and last seen and the latest release.",
+			object(
+				&json!({"query": {"type": "string", "description": "Sentry search text, such as an exception class, a mod id or words from the message."}}),
+				&["query"]
+			)
+		),
+		tool(
+			"read_sentry_issue",
+			"Read one Sentry issue's latest event: the exception, the in-app stack \
+			 frames, version tags and the first and last release it was seen in.",
+			object(
+				&json!({"issue_id": {"type": "string", "description": "The issue id or short id from search_sentry, such as ONECONFIG-1A."}}),
+				&["issue_id"]
+			)
+		),
+		tool(
+			"inspect_mod",
+			"Download a third-party mod's jar and list what's inside: its metadata \
+			 file, entrypoints, mixin configs with their mixin classes, bundled jars \
+			 and its biggest packages. Use it to check a crash or conflict against the \
+			 mod's real code when its source isn't on GitHub, or the source may not \
+			 match the version the player runs. Then use read_mod_file and \
+			 decompile_class with the same mod fields.",
+			object(&jar_fields(&json!({})), &["mod"])
+		),
+		tool(
+			"read_mod_file",
+			"Read a text file inside a mod's jar, such as a mixin config or \
+			 fabric.mod.json, at most 500 lines a call.",
+			object(
+				&jar_fields(&json!({
+					"path": {"type": "string", "description": "Path inside the jar, as inspect_mod lists it."},
+					"from": {"type": "integer", "minimum": 1, "description": "First line, counting from 1."}
+				})),
+				&["mod", "path"]
+			)
+		),
+		tool(
+			"decompile_class",
+			"Decompile one class from a mod's jar, such as a mixin from inspect_mod, to \
+			 read what it really does. At most 600 lines.",
+			object(
+				&jar_fields(&json!({
+					"class": {"type": "string", "description": "The class name, such as com.example.mixin.FooMixin."}
+				})),
+				&["mod", "class"]
+			)
+		),
+		tool(
+			"search_findings",
+			"Search findings shared across tickets: what was already learned about a \
+			 bug, crash or issue key (cause, logs seen, what worked, what did not). \
+			 Check before digging into a crash or filing a bug.",
+			object(
+				&json!({
+					"q": {"type": "string", "description": "Words, a crash signature, or an issue key such as Polyfrost/OneConfig#123."}
+				}),
+				&["q"]
+			)
+		),
+		tool(
+			"read_findings",
+			"Read the full findings for one key.",
+			object(
+				&json!({
+					"key": {"type": "string", "description": "The key, such as Polyfrost/OneConfig#123 or a crash signature."}
+				}),
+				&["key"]
+			)
+		),
+		tool(
+			"write_findings",
+			"Add to the shared findings for a key, so the next ticket with the same \
+			 problem starts from here. Write facts: cause, evidence, versions affected, \
+			 what fixed it, what did not. No player names or personal details.",
+			object(
+				&json!({
+					"key": {"type": "string", "description": "An issue key such as Polyfrost/OneConfig#123, or a short crash signature."},
+					"content": {"type": "string", "description": "What to add, at most 4,000 characters."}
+				}),
+				&["key", "content"]
 			)
 		),
 		tool(
@@ -263,6 +411,34 @@ pub fn definitions() -> Value {
 			])
 		),
 		tool(
+			"track_issues",
+			"Create or update the separate problems in this ticket, by key. Every \
+			 problem the player raised gets its own key, and each moves on its own. The \
+			 ticket can only be resolved once every key is done, and only put on hold \
+			 once none is open. Fields you leave out keep their value; a new key starts \
+			 open.",
+			object(
+				&json!({
+					"issues": {
+						"type": "array",
+						"items": object(
+							&json!({
+								"key": {"type": "string", "description": "Short slug, such as polydium-crash-intel."},
+								"title": {"type": "string", "description": "One line, no player details."},
+								"state": {"type": "string", "enum": ["open", "waiting_player", "waiting_release", "done"], "description": "open: our turn. waiting_player: we asked for something. waiting_release: the fix is coming in a release. done: finished."},
+								"resolution": {"type": "string", "description": "Required with done; the same values as the ticket's resolution."},
+								"resolution_detail": {"type": "string", "description": "Only with done. Needed with third_party_mod: the mod's name."},
+								"snooze_release": {"type": "object", "description": "With waiting_release: {project_id, mod_id?, version}. The ticket wakes when that release reaches the player."},
+								"issue_ref": {"type": "object", "description": "A GitHub issue already linked to this ticket: {repo, number}."}
+							}),
+							&["key"]
+						)
+					}
+				}),
+				&["issues"]
+			)
+		),
+		tool(
 			"escalate",
 			"Ask a developer one question you need answered before you can help, with \
 			 the evidence behind it.",
@@ -273,8 +449,9 @@ pub fn definitions() -> Value {
 			"File a bug as a GitHub issue in a project's repo. Issues are public: no \
 			 names, IDs, server addresses or chat lines, and quote logs only from the \
 			 redacted text. Write in English and describe the problem without proposing \
-			 a fix. Filing doesn't resolve the ticket: resolve it as bug_filed with \
-			 update_ticket afterwards.",
+			 a fix. Filing doesn't resolve the ticket: set the tracked issue to \
+			 waiting_release with snooze_release once you know which release has the \
+			 fix.",
 			object(
 				&json!({
 					"repo": {"type": "string", "description": "owner/name."},
@@ -291,7 +468,8 @@ pub fn definitions() -> Value {
 							"problem_areas": {"type": "string", "description": "Optional rough pointers: a class, feature or mixin."}
 						}),
 						&["title", "summary", "steps", "expected", "actual", "versions"]
-					)
+					),
+					"key": {"type": "string", "description": "The tracked issue this bug belongs to."}
 				}),
 				&["repo", "fields"]
 			)
@@ -304,7 +482,8 @@ pub fn definitions() -> Value {
 				&json!({
 					"issue_id": {"type": "string"},
 					"repo": {"type": "string"},
-					"number": {"type": "integer"}
+					"number": {"type": "integer"},
+					"key": {"type": "string", "description": "The tracked issue this bug belongs to."}
 				}),
 				&[]
 			)
@@ -411,11 +590,31 @@ pub fn route(name: &str, input: &Value, ticket_id: Uuid, turn_id: Uuid) -> Optio
 		}
 		"search_issues" =>
 			read("support_agent_search_issues", pick(input, &["repo", "q"])),
-		"search_code" => read("support_agent_search_code", pick(input, &["repo", "q"])),
-		"read_code" => read(
-			"support_agent_read_code",
-			pick(input, &["repo", "path", "from", "to"])
-		),
+		"track_issues" => Route {
+			tool: "support_agent_issues",
+			arguments: json!({
+				"body": {
+					"ticket_id": ticket_id,
+					"turn_id": turn_id,
+					"issues": input.get("issues")?
+				}
+			}),
+			kind: Kind::Write
+		},
+		"search_findings" => read("support_agent_findings", pick(input, &["q"])),
+		"read_findings" => read("support_agent_findings", pick(input, &["key"])),
+		"write_findings" => Route {
+			tool: "support_agent_write_findings",
+			arguments: json!({
+				"body": {
+					"key": input.get("key")?,
+					"content": input.get("content")?,
+					"ticket_id": ticket_id,
+					"turn_id": turn_id
+				}
+			}),
+			kind: Kind::Write
+		},
 		"reply" => ticket_write(
 			"support_agent_reply",
 			ticket_id,
@@ -490,14 +689,14 @@ pub fn route(name: &str, input: &Value, ticket_id: Uuid, turn_id: Uuid) -> Optio
 			"support_agent_file_issue",
 			ticket_id,
 			turn_id,
-			pick(input, &["repo", "fields"]),
+			pick(input, &["repo", "fields", "key"]),
 			Kind::Write
 		),
 		"link_issue" => ticket_write(
 			"support_agent_link_issue",
 			ticket_id,
 			turn_id,
-			pick(input, &["issue_id", "repo", "number"]),
+			pick(input, &["issue_id", "repo", "number", "key"]),
 			Kind::Write
 		),
 		"hand_off" => ticket_write(

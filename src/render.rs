@@ -10,7 +10,8 @@ const WRAP_CLOSE: &str = "</untrusted>";
 
 pub struct Digest {
 	pub attachment_id: String,
-	pub text: String
+	pub text: String,
+	pub raw: String
 }
 
 pub struct TurnView<'a> {
@@ -162,6 +163,48 @@ fn issues(ticket: &Value) -> String {
 		})
 		.collect::<Vec<_>>()
 		.join(", ")
+}
+
+fn tracked(ticket: &Value) -> String {
+	items(ticket, "tracked_issues")
+		.iter()
+		.map(|issue| {
+			let mut line = format!(
+				"<issue key=\"{}\" state=\"{}\"",
+				attr(&text(issue, "key")),
+				attr(&text(issue, "state"))
+			);
+			let resolution = text(issue, "resolution");
+			if !resolution.is_empty() {
+				let _ = write!(line, " resolution=\"{}\"", attr(&resolution));
+			}
+			let detail = text(issue, "resolution_detail");
+			if !detail.is_empty() {
+				let _ = write!(line, " detail=\"{}\"", attr(&detail));
+			}
+			if let Some(github) = issue.get("issue").filter(|github| !github.is_null()) {
+				let _ = write!(
+					line,
+					" github=\"{}#{}\"",
+					attr(&text(github, "repo")),
+					text(github, "number")
+				);
+			}
+			if let Some(release) = issue
+				.get("snooze_release")
+				.filter(|release| !release.is_null())
+			{
+				let _ = write!(line, " release=\"{}\"", attr(&text(release, "version")));
+			}
+			let _ = write!(
+				line,
+				">{}</issue>",
+				plain(issue.get("title").unwrap_or(&Value::Null))
+			);
+			line
+		})
+		.collect::<Vec<_>>()
+		.join("\n")
 }
 
 fn messages(ticket: &Value, out: &mut String) {
@@ -340,6 +383,14 @@ pub fn turn_message(view: &TurnView<'_>) -> String {
 	{
 		let _ = writeln!(out, "<audit>{}</audit>", plain(finding));
 	}
+	if let Some(wake) = ticket.get("wake").and_then(Value::as_str) {
+		let _ = writeln!(out, "<wake>{}</wake>", attr(wake));
+	}
+	let _ = writeln!(
+		out,
+		"<tracked_issues>\n{}\n</tracked_issues>",
+		tracked(ticket)
+	);
 	let _ = writeln!(out, "<notes>{}</notes>", text(ticket, "agent_notes"));
 	let client_info = ticket.get("client_info").map(plain).unwrap_or_default();
 	let _ = writeln!(
@@ -393,9 +444,12 @@ pub fn turn_message(view: &TurnView<'_>) -> String {
 		for digest in view.digests {
 			let _ = writeln!(
 				out,
-				"<digest file=\"{}\">{}</digest>",
+				"<digest file=\"{}\">{}</digest>\n<log_slices \
+				 file=\"{}\">{}</log_slices>",
 				digest.attachment_id,
-				slot("log", &digest.text)
+				slot("log", &digest.text),
+				digest.attachment_id,
+				slot("log", &digest.raw)
 			);
 		}
 		out.push_str("</log_digests>\n");

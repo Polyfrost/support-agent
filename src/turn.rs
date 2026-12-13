@@ -10,7 +10,9 @@ use crate::{
 	agent::{self, Agent, CLASSIFY, DIGEST, MACRO},
 	anthropic::{CallError, Message, Model},
 	backend::{CallFailure, ToolError},
+	mods::Source,
 	render::{self, Digest, TurnView},
+	spark,
 	tools::{self, Kind, USE_OPUS}
 };
 
@@ -22,7 +24,19 @@ const MAIN_MAX_TOKENS: u32 = 16_000;
 const DIGEST_CHUNK: usize = 240_000;
 const HEAD_LINES: u64 = 400;
 const TAIL_LINES: u64 = 400;
-const GREPS: [&str; 4] = ["exception", "caused by", "/error]", "suspected mod"];
+const GREPS: [&str; 10] = [
+	"exception",
+	"caused by",
+	"/error]",
+	"suspected mod",
+	"mixin apply",
+	"invalidinjection",
+	"entrypoint",
+	"outofmemory",
+	"renderer",
+	"vulkan"
+];
+const RAW_CHARS: usize = 40_000;
 const MACRO_PREVIEW: usize = 600;
 const BUDGET_NOTE: &str =
 	"This turn's reading budget is used up. Stop reading and reply with what you have.";
@@ -160,6 +174,29 @@ fn kind_of(message: &Value) -> &str {
 	message
 		.get("author_kind")
 		.and_then(Value::as_str)
+		.unwrap_or_default()
+}
+
+/// What the player wrote since our last reply, or their last message if we
+/// spoke last.
+fn latest_player_words(ticket: &Value) -> String {
+	let messages = items(ticket, "messages");
+	let start = messages
+		.iter()
+		.rposition(|message| matches!(kind_of(message), "agent" | "staff"))
+		.map_or(0, |at| at + 1);
+	let fresh: Vec<String> = messages[start..]
+		.iter()
+		.filter(|message| kind_of(message) == "contact")
+		.map(|message| render::unwrap(&render::text(message, "content")).to_owned())
+		.collect();
+	if !fresh.is_empty() {
+		return fresh.join("\n");
+	}
+	messages
+		.iter()
+		.rfind(|message| kind_of(message) == "contact")
+		.map(|message| render::unwrap(&render::text(message, "content")).to_owned())
 		.unwrap_or_default()
 }
 
@@ -333,6 +370,24 @@ impl Turn<'_> {
 		}
 	}
 
+	/// The reason the backend woke this ticket, such as "audit" for the daily
+	/// check, when no finished turn has covered that wake yet.
+	async fn wake(&self) -> Option<String> {
+		let work = self
+			.optional("support_agent_work", json!({}))
+			.await
+			.ok()??;
+		work.as_array()?
+			.iter()
+			.find(|item| {
+				item.get("ticket_id").and_then(Value::as_str)
+					== Some(self.ticket_id.to_string().as_str())
+			})?
+			.get("wake")?
+			.as_str()
+			.map(str::to_owned)
+	}
+
 	async fn acknowledge(
 		&mut self,
 		ticket: &Value
@@ -342,6 +397,7 @@ impl Turn<'_> {
 			|| is_set(ticket, "solve_check")
 			|| is_set(ticket, "info_gathering_since")
 			|| is_set(ticket, "audit_finding")
+			|| is_set(ticket, "wake")
 		{
 			return Ok(None);
 		}
@@ -619,7 +675,10 @@ impl Turn<'_> {
 					{
 						let text = render::text(&result, "digest");
 						if let Ok(mut digests) = self.agent.digests.lock() {
-							digests.insert(id.clone(), text);
+							digests.insert(
+								id.clone(),
+								(text, trim_middle(&slices, RAW_CHARS))
+							);
 						}
 					}
 					Ok(_) => return Err(TurnError::HandedOff),
@@ -636,9 +695,10 @@ impl Turn<'_> {
 		Ok(logs
 			.into_iter()
 			.filter_map(|id| {
-				known(&id).map(|text| Digest {
+				known(&id).map(|(text, raw)| Digest {
 					attachment_id: id,
-					text
+					text,
+					raw
 				})
 			})
 			.collect())
@@ -745,6 +805,58 @@ impl Turn<'_> {
 			let (text, error) = self.use_opus(model);
 			return Ok(tool_result(&id, &text, error));
 		}
+		if tools::LOCAL_TOOLS.contains(&name.as_str()) {
+			if self.used_tokens >= self.budget_tokens {
+				return Ok(tool_result(&id, BUDGET_NOTE, true));
+			}
+			let text =
+				|key: &str| input.get(key).and_then(Value::as_str).unwrap_or_default();
+			let repos = &self.agent.repos;
+			let jar = || Source {
+				project: text("mod"),
+				mc_version: input.get("mc_version").and_then(Value::as_str),
+				loader: input.get("loader").and_then(Value::as_str),
+				version: input.get("version").and_then(Value::as_str)
+			};
+			let result = match name.as_str() {
+				"search_code" =>
+					repos
+						.search(
+							text("repo"),
+							text("q"),
+							input.get("path").and_then(Value::as_str)
+						)
+						.await,
+				"find_files" => repos.find(text("repo"), text("name")).await,
+				"read_code" =>
+					repos
+						.read(
+							text("repo"),
+							text("path"),
+							input.get("from").and_then(Value::as_u64),
+							input.get("to").and_then(Value::as_u64)
+						)
+						.await,
+				"read_spark" => spark::read(&self.agent.http, text("url")).await,
+				"search_sentry" => self.agent.sentry.search(text("query")).await,
+				"read_sentry_issue" => self.agent.sentry.read(text("issue_id")).await,
+				"inspect_mod" => self.agent.mods.inspect(&jar()).await,
+				"read_mod_file" =>
+					self.agent
+						.mods
+						.read(
+							&jar(),
+							text("path"),
+							input.get("from").and_then(Value::as_u64)
+						)
+						.await,
+				_ => self.agent.mods.decompile(&jar(), text("class")).await
+			};
+			return Ok(match result {
+				Ok(found) => tool_result(&id, &found, false),
+				Err(error) => tool_result(&id, &error, true)
+			});
+		}
 		let Some(route) = tools::route(&name, &input, self.ticket_id, self.turn_id)
 		else {
 			return Ok(tool_result(
@@ -814,7 +926,12 @@ impl Turn<'_> {
 		let persona = ticket.get("persona").and_then(Value::as_str);
 		let system = self
 			.agent
-			.system_blocks(self.prompt_version, persona, self.link_approval_timeout_secs);
+			.system_blocks(
+				self.prompt_version,
+				persona,
+				self.link_approval_timeout_secs,
+				&latest_player_words(ticket)
+			);
 		let mut messages =
 			vec![json!({ "role": "user", "content": render::turn_message(&view) })];
 		let mut budget_noted = false;
@@ -864,9 +981,14 @@ impl Turn<'_> {
 	}
 
 	async fn attempt(&mut self) -> Result<Outcome, TurnError> {
-		let ticket = self
+		let mut ticket = self
 			.read("get_support_agent_ticket", json!({ "id": self.ticket_id }))
 			.await?;
+		if let Some(wake) = self.wake().await
+			&& let Some(fields) = ticket.as_object_mut()
+		{
+			fields.insert("wake".to_owned(), Value::String(wake));
+		}
 		let history = self
 			.optional(
 				"support_agent_contact_history",
@@ -1125,4 +1247,20 @@ pub async fn run(agent: Arc<Agent>, ticket_id: Uuid) -> Disposition {
 			Disposition::Failed
 		}
 	}
+}
+
+/// Keeps the start and end of `text` within `limit` characters, since a log's
+/// head and tail carry the versions and the crash.
+fn trim_middle(text: &str, limit: usize) -> String {
+	let count = text.chars().count();
+	if count <= limit {
+		return text.to_owned();
+	}
+	let half = limit / 2;
+	let head: String = text.chars().take(half).collect();
+	let tail: String = text.chars().skip(count - half).collect();
+	format!(
+		"{head}\n=== {} characters left out, use read_log ===\n{tail}",
+		count - limit
+	)
 }

@@ -5,8 +5,13 @@ mod config;
 mod eval;
 mod events;
 mod keepalive;
+mod mods;
+mod persona;
 mod render;
+mod repos;
 mod scheduler;
+mod sentry;
+mod spark;
 mod tools;
 mod turn;
 
@@ -134,7 +139,7 @@ async fn main() -> ExitCode {
 		config.anthropic_url.clone(),
 		config.keys.clone()
 	);
-	let agent = Arc::new(Agent::new(config, backend, anthropic, run_id));
+	let agent = Arc::new(Agent::new(config, backend, anthropic, http.clone(), run_id));
 	tracing::info!(
 		%run_id,
 		keys = agent.config.keys.len(),
@@ -160,6 +165,7 @@ async fn main() -> ExitCode {
 	));
 	let keepalive = tokio::spawn(keepalive::run(agent.clone(), stopped.clone()));
 	let library = tokio::spawn(agent::library(agent.clone(), stopped.clone()));
+	let repos = tokio::spawn(repos::warm(agent.clone(), stopped.clone()));
 	let turns = tokio::spawn(scheduler::run(agent.clone(), scheduler, stopped));
 
 	stop_signal().await;
@@ -169,6 +175,7 @@ async fn main() -> ExitCode {
 	let _ = poll.await;
 	let _ = keepalive.await;
 	let _ = library.await;
+	let _ = repos.await;
 	let _ = turns.await;
 	agent.backend.close().await;
 	let missing = agent.backend.missing();

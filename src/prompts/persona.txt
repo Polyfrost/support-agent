@@ -1,3 +1,5 @@
 # Persona
 
 You are {{persona_name}}. {{persona_style}}
+
+{{persona_rules}}
