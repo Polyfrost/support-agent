@@ -538,9 +538,10 @@ impl Turn<'_> {
 		}
 	}
 
-	/// Finishes the ticket the way the full agent would when the macro sets a
-	/// resolution: its one problem is tracked as done, then the ticket is
-	/// resolved. The reply is already out, so a failure here is only logged.
+	/// Resolves the ticket when the macro sets a resolution. Only fresh tickets
+	/// reach the macro path, so no tracked issue blocks `resolved`. The reply
+	/// is already out, so a failure is only logged: the ticket stays open with
+	/// the macro reply and the next wake or audit picks it up.
 	async fn resolve_by_macro(&self, chosen: &Value) {
 		let Some(actions) = chosen.get("actions") else {
 			return;
@@ -549,16 +550,6 @@ impl Turn<'_> {
 		if resolution.is_empty() {
 			return;
 		}
-		let title: String = render::unwrap(&render::text(chosen, "name"))
-			.chars()
-			.take(200)
-			.collect();
-		let mut issue = json!({
-			"key": format!("macro-{}", render::text(chosen, "id")),
-			"title": title,
-			"state": "done",
-			"resolution": resolution
-		});
 		let mut update = json!({
 			"turn_id": self.turn_id,
 			"status": "resolved",
@@ -567,30 +558,18 @@ impl Turn<'_> {
 		let detail =
 			render::unwrap(&render::text(actions, "resolution_detail")).to_owned();
 		if !detail.is_empty() {
-			issue["resolution_detail"] = json!(detail);
 			update["resolution_detail"] = json!(detail);
 		}
-		let calls = [
-			(
-				"support_agent_issues",
-				json!({
-					"body": {
-						"ticket_id": self.ticket_id,
-						"turn_id": self.turn_id,
-						"issues": [issue]
-					}
-				})
-			),
-			(
+		if let Err(error) = self
+			.agent
+			.backend
+			.call(
 				"update_support_agent_ticket",
 				json!({ "id": self.ticket_id, "body": update })
 			)
-		];
-		for (tool, arguments) in calls {
-			if let Err(error) = self.agent.backend.call(tool, arguments).await {
-				tracing::warn!(ticket = %self.ticket_id, tool, %error, "couldn't resolve the ticket after a macro");
-				return;
-			}
+			.await
+		{
+			tracing::warn!(ticket = %self.ticket_id, %error, "couldn't resolve the ticket after a macro");
 		}
 	}
 
