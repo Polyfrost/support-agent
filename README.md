@@ -28,13 +28,15 @@ Set these, then start `target/release/support-agent`.
 | `SUPPORT_AGENT_WORK_POLL_SECS` | no | How often to check for missed work. Defaults to 300, minimum 30 |
 | `SUPPORT_AGENT_SHUTDOWN_GRACE_SECS` | no | How long running turns get to finish on shutdown. Defaults to 60 |
 | `SUPPORT_AGENT_TICKETS` | no | Ticket ids separated by commas. When set, the agent works only on these tickets and ignores the rest. Meant for test servers |
-| `SUPPORT_AGENT_REPOS_DIR` | no | Where public GitHub repos are cloned for the code tools. Defaults to `repos`. Needs `git` on the path |
-| `SUPPORT_AGENT_MODS_DIR` | no | Where third-party mod jars are cached for the mod tools. Defaults to `mods` |
+| `SUPPORT_AGENT_REPOS_DIR` | no | Where public GitHub repos are cloned for the code tools. Defaults to `repos`. Needs `git` on the path. The agent owns this folder, see below |
+| `SUPPORT_AGENT_MODS_DIR` | no | Where third-party mod jars are cached for the mod tools. Defaults to `mods`. The agent owns this folder, see below |
 | `SUPPORT_AGENT_DECOMPILER` | no | Path to a Vineflower jar for `decompile_class`. Needs `java` on the path. Without it the tool returns only the class's fields and methods |
 | `SUPPORT_AGENT_SENTRY_TOKEN` | no | A Sentry auth token with read access to issues and events. Without it the Sentry tools tell the model they aren't set up |
 | `SUPPORT_AGENT_SENTRY_ORG` | with the token | The Sentry organization slug |
 | `SUPPORT_AGENT_SENTRY_URL` | no | Defaults to `https://sentry.io` |
 | `SUPPORT_AGENT_LOG` | no | Log filter, for example `support_agent=debug,info`. Defaults to `info` |
+
+The repos and mods folders belong to the agent: point each at its own empty or missing folder and keep nothing else in it. The agent fetches and deletes old repos and jars on its own. To be safe it only touches what it marked as its own: a checkout with `.git/support-agent-fetched`, and jars in a mods folder that has `.support-agent-mods`, which the agent adds when it finds the folder empty. A repo folder it didn't clone is left alone and that repo can't be read, and a mods folder that already held files is never cleaned up.
 
 Keys and tokens are never logged. Keep them in your service manager's secret store, not in a file next to the binary.
 

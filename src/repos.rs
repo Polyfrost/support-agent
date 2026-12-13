@@ -8,10 +8,12 @@ use std::{
 };
 
 use tokio::{
+	io::AsyncReadExt,
 	process::Command,
 	sync::{Mutex, watch},
 	time::{sleep, timeout}
 };
+use uuid::Uuid;
 
 use crate::agent::Agent;
 
@@ -26,11 +28,17 @@ const SEARCH_LINES: usize = 200;
 const LINE_CHARS: usize = 300;
 const READ_LINES: u64 = 500;
 const FIND_FILES: usize = 200;
+const OUTPUT_CAP: usize = 4 * 1024 * 1024;
+const ERROR_CAP: u64 = 16 * 1024;
 
 /// Shallow clones of public GitHub repos for the code tools. A repo is cloned
 /// on first use and fetched again on use once it's older than `fresh`; ones
 /// used in the last three days are kept fetched in the background, and ones
 /// unused for two weeks are deleted.
+///
+/// The `.git/support-agent-fetched` stamp marks a checkout as the agent's: only
+/// stamped folders are ever fetched, reset or deleted, and a folder at a repo's
+/// path without it is left alone.
 pub struct Repos {
 	root: PathBuf,
 	fresh: Duration,
@@ -79,7 +87,13 @@ pub fn clip(line: &str) -> String {
 	}
 }
 
-async fn git(cwd: &Path, args: &[&str], limit: Duration) -> Result<String, String> {
+struct Output {
+	text: String,
+	/// The output went past `OUTPUT_CAP` and `text` holds only its start.
+	cut: bool
+}
+
+async fn git(cwd: &Path, args: &[&str], limit: Duration) -> Result<Output, String> {
 	let mut command = Command::new("git");
 	// No credential helper or prompt: only public repos, and the server's own
 	// credentials never leak in.
@@ -89,16 +103,55 @@ async fn git(cwd: &Path, args: &[&str], limit: Duration) -> Result<String, Strin
 		.current_dir(cwd)
 		.env("GIT_TERMINAL_PROMPT", "0")
 		.stdin(Stdio::null())
+		.stdout(Stdio::piped())
+		.stderr(Stdio::piped())
 		.kill_on_drop(true);
-	let output = timeout(limit, command.output())
+	let run = async move {
+		let mut child = command.spawn()?;
+		let (Some(stdout), Some(stderr)) = (child.stdout.take(), child.stderr.take())
+		else {
+			return Err(std::io::Error::other("git's output isn't piped"));
+		};
+		let mut out = Vec::new();
+		let mut err = Vec::new();
+		// Reads at most one byte past the cap, then stops git so a huge file or
+		// search never sits in memory whole.
+		let read_out = async {
+			let read = stdout
+				.take(OUTPUT_CAP as u64 + 1)
+				.read_to_end(&mut out)
+				.await;
+			if out.len() > OUTPUT_CAP {
+				let _ = child.start_kill();
+			}
+			read
+		};
+		let read_err = async { stderr.take(ERROR_CAP).read_to_end(&mut err).await };
+		let (read_out, read_err) = tokio::join!(read_out, read_err);
+		read_out?;
+		read_err?;
+		let status = child.wait().await?;
+		Ok((status, out, err))
+	};
+	let (status, mut out, err) = timeout(limit, run)
 		.await
 		.map_err(|_| "git took too long".to_owned())?
 		.map_err(|error| format!("couldn't run git: {error}"))?;
-	if output.status.success() {
-		Ok(String::from_utf8_lossy(&output.stdout).into_owned())
-	} else {
-		Err(String::from_utf8_lossy(&output.stderr).trim().to_owned())
+	let cut = out.len() > OUTPUT_CAP;
+	if cut {
+		out.truncate(OUTPUT_CAP);
+		let end = out
+			.iter()
+			.rposition(|byte| *byte == b'\n')
+			.map_or(0, |at| at + 1);
+		out.truncate(end);
+	} else if !status.success() {
+		return Err(String::from_utf8_lossy(&err).trim().to_owned());
 	}
+	Ok(Output {
+		text: String::from_utf8_lossy(&out).into_owned(),
+		cut
+	})
 }
 
 impl Repos {
@@ -137,13 +190,35 @@ impl Repos {
 		let _held = lock.lock().await;
 		let dir = self.root.join(&repo);
 		let marker = dir.join(".git").join(FETCHED);
-		if !dir.join(".git").is_dir() {
-			let parent = dir.parent().unwrap_or(&self.root);
-			fs::create_dir_all(parent).map_err(|error| error.to_string())?;
-			let url = format!("https://github.com/{repo}.git");
-			// git runs in `parent`, so the target is the bare folder name.
-			let target = repo.rsplit('/').next().unwrap_or(&repo);
-			if let Err(error) = git(
+		if marker.is_file() {
+			if age(&marker).is_none_or(|age| age > self.fresh)
+				&& let Err(error) = self.refresh(&dir).await
+			{
+				tracing::info!(repo, %error, "couldn't fetch a repo, using the copy on disk");
+			}
+		} else if dir.exists() {
+			tracing::warn!(dir = %dir.display(), "a repo's folder isn't one the agent cloned, leaving it alone");
+			return Err(format!("couldn't read {repo} right now"));
+		} else {
+			self.clone_repo(&repo, &dir).await?;
+		}
+		stamp(&dir.join(".git").join(USED));
+		Ok(dir)
+	}
+
+	/// Clones into a fresh folder next to `dir` and moves it into place only
+	/// once it's complete and stamped, so a failed clone never leaves a
+	/// half-written checkout and never touches anything already at `dir`.
+	async fn clone_repo(&self, repo: &str, dir: &Path) -> Result<(), String> {
+		let parent = dir.parent().unwrap_or(&self.root);
+		fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+		// Repo names can't start with a dot (see `valid_part`), so this never
+		// collides with a checkout.
+		let temp_name = format!(".clone-{}", Uuid::now_v7());
+		let temp = parent.join(&temp_name);
+		let url = format!("https://github.com/{repo}.git");
+		let cloned = async {
+			git(
 				parent,
 				&[
 					"clone",
@@ -153,26 +228,28 @@ impl Repos {
 					"--no-tags",
 					"-q",
 					&url,
-					target
+					&temp_name
 				],
 				CLONE_LIMIT
 			)
-			.await
-			{
-				let _ = fs::remove_dir_all(&dir);
-				tracing::info!(repo, %error, "couldn't clone a repo");
-				return Err(format!(
-					"couldn't clone {repo}: it's private, doesn't exist or is too big"
-				));
-			}
-			stamp(&marker);
-		} else if age(&marker).is_none_or(|age| age > self.fresh)
-			&& let Err(error) = self.refresh(&dir).await
-		{
-			tracing::info!(repo, %error, "couldn't fetch a repo, using the copy on disk");
+			.await?;
+			fs::write(temp.join(".git").join(FETCHED), [])
+				.and_then(|()| fs::rename(&temp, dir))
+				.map_err(|error| error.to_string())
 		}
-		stamp(&dir.join(".git").join(USED));
-		Ok(dir)
+		.await;
+		if let Err(error) = cloned {
+			if temp.exists()
+				&& let Err(error) = fs::remove_dir_all(&temp)
+			{
+				tracing::warn!(dir = %temp.display(), %error, "couldn't remove a failed clone");
+			}
+			tracing::info!(repo, %error, "couldn't clone a repo");
+			return Err(format!(
+				"couldn't clone {repo}: it's private, doesn't exist or is too big"
+			));
+		}
+		Ok(())
 	}
 
 	pub async fn search(
@@ -201,16 +278,17 @@ impl Repos {
 			Err(error) if error.is_empty() => return Ok("No matches.".to_owned()),
 			Err(error) => return Err(error)
 		};
-		let lines: Vec<&str> = found.lines().collect();
+		let lines: Vec<&str> = found.text.lines().collect();
 		let mut out: Vec<String> = lines
 			.iter()
 			.take(SEARCH_LINES)
 			.map(|line| clip(line))
 			.collect();
-		if lines.len() > SEARCH_LINES {
+		if lines.len() > SEARCH_LINES || found.cut {
 			out.push(format!(
-				"… {} more lines. Narrow the search or give a path.",
-				lines.len() - SEARCH_LINES
+				"… {}{} more lines. Narrow the search or give a path.",
+				lines.len().saturating_sub(SEARCH_LINES),
+				if found.cut { "+" } else { "" }
 			));
 		}
 		Ok(out.join("\n"))
@@ -221,6 +299,7 @@ impl Repos {
 		let needle = name.to_lowercase();
 		let files = git(&dir, &["ls-files"], GIT_LIMIT).await?;
 		let hits: Vec<&str> = files
+			.text
 			.lines()
 			.filter(|file| file.to_lowercase().contains(&needle))
 			.take(FIND_FILES)
@@ -241,7 +320,7 @@ impl Repos {
 	) -> Result<String, String> {
 		let dir = self.checkout(repo).await?;
 		// `git show` reads from the commit, so a path can't reach outside the repo.
-		let text = git(
+		let Output { text, cut } = git(
 			&dir,
 			&["show", &format!("HEAD:{}", path.trim_start_matches('/'))],
 			GIT_LIMIT
@@ -262,8 +341,13 @@ impl Repos {
 			.take(usize_of(to.saturating_sub(from) + 1))
 			.map(|(at, line)| format!("{}: {}", at + 1, clip(line)))
 			.collect();
+		let of = if cut {
+			format!("at least {total} (only the first 4 MiB of the file is read)")
+		} else {
+			total.to_string()
+		};
 		Ok(format!(
-			"{path}, lines {from} to {to} of {total}\n{}",
+			"{path}, lines {from} to {to} of {of}\n{}",
 			body.join("\n")
 		))
 	}
@@ -274,6 +358,10 @@ impl Repos {
 		};
 		for owner in owners.flatten() {
 			for entry in fs::read_dir(owner.path()).into_iter().flatten().flatten() {
+				// A clone still in progress.
+				if entry.file_name().to_string_lossy().starts_with('.') {
+					continue;
+				}
 				let dir = entry.path();
 				let repo = format!(
 					"{}/{}",
@@ -283,8 +371,7 @@ impl Repos {
 				let lock = self.lock(&repo);
 				let _held = lock.lock().await;
 				let git_dir = dir.join(".git");
-				// Only folders a finished clone stamped are ours: anything else
-				// is someone else's data or a clone still running.
+				// Only folders a finished clone stamped are ours.
 				if !git_dir.join(FETCHED).is_file() {
 					continue;
 				}

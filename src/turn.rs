@@ -37,6 +37,7 @@ const GREPS: [&str; 10] = [
 	"vulkan"
 ];
 const RAW_CHARS: usize = 40_000;
+const DIGEST_CACHE: usize = 200;
 const MACRO_PREVIEW: usize = 600;
 const BUDGET_NOTE: &str =
 	"This turn's reading budget is used up. Stop reading and reply with what you have.";
@@ -524,6 +525,7 @@ impl Turn<'_> {
 				self.note_reply(&sent);
 				self.ran_model = Model::Haiku;
 				tracing::info!(ticket = %self.ticket_id, "Haiku picked a macro");
+				self.resolve_by_macro(chosen).await;
 				Ok(Some(self.outcome()))
 			}
 			Err(CallFailure::Tool(error)) if ends_turn(&error) => Err(TurnError::Stale),
@@ -532,6 +534,62 @@ impl Turn<'_> {
 			Err(error) => {
 				tracing::warn!(%error, "the macro reply failed, handing the turn to Sonnet");
 				Ok(None)
+			}
+		}
+	}
+
+	/// Finishes the ticket the way the full agent would when the macro sets a
+	/// resolution: its one problem is tracked as done, then the ticket is
+	/// resolved. The reply is already out, so a failure here is only logged.
+	async fn resolve_by_macro(&self, chosen: &Value) {
+		let Some(actions) = chosen.get("actions") else {
+			return;
+		};
+		let resolution = render::text(actions, "resolution");
+		if resolution.is_empty() {
+			return;
+		}
+		let title: String = render::unwrap(&render::text(chosen, "name"))
+			.chars()
+			.take(200)
+			.collect();
+		let mut issue = json!({
+			"key": format!("macro-{}", render::text(chosen, "id")),
+			"title": title,
+			"state": "done",
+			"resolution": resolution
+		});
+		let mut update = json!({
+			"turn_id": self.turn_id,
+			"status": "resolved",
+			"resolution": resolution
+		});
+		let detail =
+			render::unwrap(&render::text(actions, "resolution_detail")).to_owned();
+		if !detail.is_empty() {
+			issue["resolution_detail"] = json!(detail);
+			update["resolution_detail"] = json!(detail);
+		}
+		let calls = [
+			(
+				"support_agent_issues",
+				json!({
+					"body": {
+						"ticket_id": self.ticket_id,
+						"turn_id": self.turn_id,
+						"issues": [issue]
+					}
+				})
+			),
+			(
+				"update_support_agent_ticket",
+				json!({ "id": self.ticket_id, "body": update })
+			)
+		];
+		for (tool, arguments) in calls {
+			if let Err(error) = self.agent.backend.call(tool, arguments).await {
+				tracing::warn!(ticket = %self.ticket_id, tool, %error, "couldn't resolve the ticket after a macro");
+				return;
 			}
 		}
 	}
@@ -557,8 +615,10 @@ impl Turn<'_> {
 				return Ok(None);
 			}
 		};
-		let mut text =
-			format!("=== lines 1 to {HEAD_LINES} ===\n{}\n", slice_text(&head));
+		let mut text = format!(
+			"=== lines 1 to {HEAD_LINES} ===\n{}\n",
+			render::flatten(&slice_text(&head))
+		);
 		let total = head.get("total_lines").and_then(Value::as_u64);
 		if total.is_some_and(|total| total <= HEAD_LINES) {
 			return Ok(Some(text));
@@ -586,7 +646,11 @@ impl Turn<'_> {
 				Ok(slice) if withheld(&slice) => return Err(TurnError::HandedOff),
 				Ok(slice) if slice.get("matches").and_then(Value::as_u64) == Some(0) => {}
 				Ok(slice) => {
-					let _ = writeln!(text, "=== {label} ===\n{}", slice_text(&slice));
+					let _ = writeln!(
+						text,
+						"=== {label} ===\n{}",
+						render::flatten(&slice_text(&slice))
+					);
 				}
 				Err(CallFailure::Tool(error)) if ends_turn(&error) => {
 					return Err(TurnError::Stale);
@@ -611,11 +675,11 @@ impl Turn<'_> {
 			.filter(|id| !id.is_empty())
 			.collect();
 		let known = |id: &str| {
-			self.agent
-				.digests
-				.lock()
-				.ok()
-				.and_then(|digests| digests.get(id).cloned())
+			self.agent.digests.lock().ok().and_then(|digests| {
+				digests
+					.get(id)
+					.map(|(text, raw, _)| (text.clone(), raw.clone()))
+			})
 		};
 		let fresh: Vec<String> = logs
 			.iter()
@@ -659,9 +723,17 @@ impl Turn<'_> {
 					{
 						let text = render::text(&result, "digest");
 						if let Ok(mut digests) = self.agent.digests.lock() {
+							if digests.len() >= DIGEST_CACHE
+								&& let Some(oldest) = digests
+									.iter()
+									.min_by_key(|(_, (_, _, added))| *added)
+									.map(|(id, _)| id.clone())
+							{
+								digests.remove(&oldest);
+							}
 							digests.insert(
 								id.clone(),
-								(text, trim_middle(&slices, RAW_CHARS))
+								(text, trim_middle(&slices, RAW_CHARS), Instant::now())
 							);
 						}
 					}

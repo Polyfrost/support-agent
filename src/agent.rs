@@ -6,7 +6,10 @@ use std::{
 
 use reqwest::Client;
 use serde_json::{Value, json};
-use tokio::{sync::watch, time::sleep};
+use tokio::{
+	sync::watch,
+	time::{Instant, sleep}
+};
 use uuid::Uuid;
 
 use crate::{
@@ -132,7 +135,9 @@ pub struct Agent {
 	pub backend: Backend,
 	pub anthropic: Anthropic,
 	pub keepalive: KeepAlive,
-	pub digests: Mutex<HashMap<String, (String, String)>>,
+	/// Log digests and their raw slices by attachment id, with when each was
+	/// added. Bounded: when full, the oldest goes first.
+	pub digests: Mutex<HashMap<String, (String, String, Instant)>>,
 	pub run_id: Uuid,
 	pub repos: Repos,
 	pub http: Client,

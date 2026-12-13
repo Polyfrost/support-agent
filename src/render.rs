@@ -92,6 +92,23 @@ pub fn wrap(source: &str, text: &str) -> String {
 	)
 }
 
+/// Backend text as one plain run: drops its untrusted marks and escapes any
+/// tag left, so the text can be cut anywhere and still be marked as a whole
+/// with `slot`. The backend escapes what it marks, so nothing is escaped twice.
+pub fn flatten(text: &str) -> String {
+	let mut out = String::with_capacity(text.len());
+	let mut rest = text;
+	while let Some(at) = rest.find(WRAP_OPEN) {
+		out.push_str(&rest[..at]);
+		rest = &rest[at..];
+		rest = rest.find('>').map_or("", |end| &rest[end + 1..]);
+	}
+	out.push_str(rest);
+	out.replace(WRAP_CLOSE, "")
+		.replace('<', "&lt;")
+		.replace('>', "&gt;")
+}
+
 pub fn plain(value: &Value) -> String {
 	let mut out = String::new();
 	write_plain(value, 0, &mut out);
@@ -486,4 +503,28 @@ pub fn turn_message(view: &TurnView<'_>) -> String {
 	let incidents = view.incidents.map(plain).unwrap_or_default();
 	let _ = write!(out, "<active_incidents>{incidents}</active_incidents>");
 	out
+}
+
+#[cfg(test)]
+mod tests {
+	use super::{flatten, slot};
+
+	#[test]
+	fn flattened_slices_stay_marked_when_cut() {
+		let slices = concat!(
+			"=== lines 1 to 2 ===\n<untrusted source=\"log\">a \
+			 &lt;b&gt;\nc</untrusted>\n",
+			"=== tail ===\n<untrusted source=\"log\">x</untrusted>> <untrusted y"
+		);
+		let flat = flatten(slices);
+		assert_eq!(
+			flat,
+			"=== lines 1 to 2 ===\na &lt;b&gt;\nc\n=== tail ===\nx&gt; "
+		);
+		let cut = &flat[..flat.len() / 2];
+		assert_eq!(
+			slot("log", cut),
+			format!("<untrusted source=\"log\">{cut}</untrusted>")
+		);
+	}
 }

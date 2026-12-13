@@ -31,6 +31,7 @@ const DOWNLOAD_LIMIT: Duration = Duration::from_secs(120);
 const API_LIMIT: Duration = Duration::from_secs(20);
 const DECOMPILE_LIMIT: Duration = Duration::from_secs(60);
 const EVICT_AFTER: Duration = Duration::from_hours(14 * 24);
+const OWNED: &str = ".support-agent-mods";
 const MAX_ENTRY: u64 = 4 * 1024 * 1024;
 const MAX_READ: u64 = 24 * 1024 * 1024;
 const MAX_INNER: usize = 300;
@@ -120,6 +121,19 @@ fn cache_name(url: &str) -> String {
 		.take(60)
 		.collect();
 	format!("{:016x}-{}", hasher.finish(), tail.trim_end_matches(".jar"))
+}
+
+/// A name `cache_name` or a download in progress could have written.
+fn cache_file(name: &str) -> bool {
+	if let Some(id) = name.strip_suffix(".part") {
+		return Uuid::parse_str(id).is_ok();
+	}
+	name.ends_with(".jar")
+		&& name.as_bytes().get(16) == Some(&b'-')
+		&& name.get(..16).is_some_and(|hash| {
+			hash.bytes()
+				.all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+		})
 }
 
 /// `a.b.C`, `a/b/C` or `a/b/C.class` as the jar path `a/b/C`.
@@ -744,6 +758,7 @@ impl Mods {
 		}
 		let bytes = read_capped(response, MAX_JAR).await?;
 		fs::create_dir_all(&self.root).map_err(|error| error.to_string())?;
+		self.claim();
 		let part = self.root.join(format!("{}.part", Uuid::now_v7()));
 		fs::write(&part, bytes)
 			.and_then(|()| fs::rename(&part, &path))
@@ -755,10 +770,28 @@ impl Mods {
 		Ok((path, label))
 	}
 
+	/// Marks `root` as the agent's when it's empty. A folder that already held
+	/// something without the mark isn't the agent's, so nothing is ever
+	/// deleted from it.
+	fn claim(&self) {
+		let marker = self.root.join(OWNED);
+		if !marker.is_file()
+			&& fs::read_dir(&self.root).is_ok_and(|mut entries| entries.next().is_none())
+			&& let Err(error) = fs::write(&marker, [])
+		{
+			tracing::warn!(path = %marker.display(), %error, "couldn't mark the mod jar folder");
+		}
+	}
+
 	fn evict(&self) {
+		if !self.root.join(OWNED).is_file() {
+			tracing::warn!(dir = %self.root.display(), "the mod jar folder isn't the agent's, so old jars aren't removed");
+			return;
+		}
 		for entry in fs::read_dir(&self.root).into_iter().flatten().flatten() {
 			let path = entry.path();
-			if age(&path).is_some_and(|age| age > EVICT_AFTER)
+			if cache_file(&entry.file_name().to_string_lossy())
+				&& age(&path).is_some_and(|age| age > EVICT_AFTER)
 				&& let Err(error) = fs::remove_file(&path)
 			{
 				tracing::warn!(path = %path.display(), %error, "couldn't remove an unused mod jar");
@@ -880,7 +913,22 @@ async fn run_decompiler(
 
 #[cfg(test)]
 mod tests {
-	use super::{allowed_url, class_path, signatures};
+	use uuid::Uuid;
+
+	use super::{OWNED, allowed_url, cache_file, cache_name, class_path, signatures};
+
+	#[test]
+	fn only_cache_files_are_evicted() {
+		let jar = format!(
+			"{}.jar",
+			cache_name("https://cdn.modrinth.com/data/x/sodium.jar")
+		);
+		assert!(cache_file(&jar));
+		assert!(cache_file(&format!("{}.part", Uuid::now_v7())));
+		assert!(!cache_file("sodium.jar"));
+		assert!(!cache_file(OWNED));
+		assert!(!cache_file("notes.part"));
+	}
 
 	#[test]
 	fn only_known_hosts_are_downloaded() {

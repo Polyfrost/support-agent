@@ -177,7 +177,7 @@ pub fn render_examples(examples: &[&Example]) -> String {
 		let _ = writeln!(
 			out,
 			"\n{}",
-			crate::render::slot("example", &format!("them: {question}"))
+			crate::render::wrap("example", &format!("them: {question}"))
 		);
 		for reply in &example.replies {
 			let _ = writeln!(out, "  reply: {reply}");
