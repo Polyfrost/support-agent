@@ -8,6 +8,7 @@ publish = false
 chrono = { version = "0.4.42", default-features = false, features = ["clock", "serde"] }
 flate2 = "1.1.11"
 futures = "0.3.32"
+regex = "1.13.2"
 reqwest = { version = "0.13.1", default-features = false, features = ["json", "stream", "query", "rustls-no-provider"] }
 rmcp = { version = "3.11.0", default-features = false, features = [
 	"client",

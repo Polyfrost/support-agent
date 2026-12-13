@@ -11,7 +11,7 @@ use std::{
 	fs::{self, File},
 	hash::{DefaultHasher, Hash, Hasher},
 	io::Read,
-	path::{Path, PathBuf},
+	path::{Path, PathBuf, absolute},
 	process::Stdio,
 	time::{Duration, SystemTime}
 };
@@ -585,10 +585,13 @@ fn signatures(class: &[u8]) -> Option<String> {
 
 impl Mods {
 	pub fn new(http: Client, root: PathBuf, decompiler: Option<PathBuf>) -> Self {
+		// The decompiler runs inside a work folder, so relative paths would
+		// resolve against that folder instead of ours.
+		let absolute = |path: PathBuf| absolute(&path).unwrap_or(path);
 		Self {
 			http,
-			root,
-			decompiler
+			root: absolute(root),
+			decompiler: decompiler.map(absolute)
 		}
 	}
 

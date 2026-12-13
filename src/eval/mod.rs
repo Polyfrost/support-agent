@@ -475,7 +475,7 @@ async fn replay(
 	let mut runs = stream::iter(ids)
 		.map(|(uuid, id)| {
 			let agent = agent.clone();
-			async move { (uuid, id, turn::run(agent, uuid).await) }
+			async move { (uuid, id, turn::run(agent, uuid, None).await) }
 		})
 		.buffer_unordered(options.concurrency);
 	while let Some((uuid, id, disposition)) = runs.next().await {

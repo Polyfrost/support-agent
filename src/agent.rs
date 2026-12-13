@@ -151,7 +151,11 @@ impl Agent {
 		run_id: Uuid
 	) -> Self {
 		let repos = Repos::new(config.repos_dir.clone(), Duration::from_mins(30));
-		let sentry = Sentry::new(http.clone(), config.sentry.take());
+		let sentry = Sentry::new(
+			http.clone(),
+			config.sentry.take(),
+			config.backend_url.clone()
+		);
 		let mods = Mods::new(
 			http.clone(),
 			config.mods_dir.clone(),

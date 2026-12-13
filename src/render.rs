@@ -70,6 +70,28 @@ pub fn slot(source: &str, text: &str) -> String {
 	}
 }
 
+fn escape(text: &str) -> String {
+	let mut escaped = String::with_capacity(text.len());
+	for character in text.chars() {
+		match character {
+			'&' => escaped.push_str("&amp;"),
+			'<' => escaped.push_str("&lt;"),
+			'>' => escaped.push_str("&gt;"),
+			other => escaped.push(other)
+		}
+	}
+	escaped
+}
+
+/// Escapes `text` and marks it as data from `source`, the same way the backend
+/// marks what it returns.
+pub fn wrap(source: &str, text: &str) -> String {
+	format!(
+		"<untrusted source=\"{source}\">{}{WRAP_CLOSE}",
+		escape(text)
+	)
+}
+
 pub fn plain(value: &Value) -> String {
 	let mut out = String::new();
 	write_plain(value, 0, &mut out);

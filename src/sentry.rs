@@ -1,8 +1,11 @@
 use std::time::Duration;
 
 use futures::future::join_all;
+use regex::{NoExpand, Regex};
 use reqwest::{Client, StatusCode, header};
+use serde::Deserialize;
 use serde_json::Value;
+use tokio::sync::OnceCell;
 
 use crate::{config::Secret, mods::USER_AGENT};
 
@@ -76,7 +79,20 @@ pub struct SentryConfig {
 /// masked.
 pub struct Sentry {
 	http: Client,
-	config: Option<SentryConfig>
+	config: Option<SentryConfig>,
+	backend_url: String,
+	rules: OnceCell<Vec<(Regex, String)>>
+}
+
+#[derive(Deserialize)]
+struct Rule {
+	pattern: String,
+	replacement: String
+}
+
+#[derive(Deserialize)]
+struct RuleSet {
+	rules: Vec<Rule>
 }
 
 /// Masks the account name in home-folder paths and anything shaped like an
@@ -260,8 +276,70 @@ fn event_lines(event: &Value) -> Vec<String> {
 }
 
 impl Sentry {
-	pub fn new(http: Client, config: Option<SentryConfig>) -> Self {
-		Self { http, config }
+	pub fn new(http: Client, config: Option<SentryConfig>, backend_url: String) -> Self {
+		Self {
+			http,
+			config,
+			backend_url,
+			rules: OnceCell::new()
+		}
+	}
+
+	/// The backend's redaction rules, which cover more than `scrub` (IPs,
+	/// tokens, emails next to punctuation). Loaded once; a failed load is
+	/// tried again on the next call.
+	async fn rules(&self) -> Result<&[(Regex, String)], String> {
+		self.rules
+			.get_or_try_init(|| async {
+				let set: RuleSet = self
+					.http
+					.get(format!("{}/v1/support/redaction-rules", self.backend_url))
+					.timeout(LIMIT)
+					.send()
+					.await
+					.and_then(reqwest::Response::error_for_status)
+					.map_err(|error| error.without_url().to_string())?
+					.json()
+					.await
+					.map_err(|error| error.without_url().to_string())?;
+				set.rules
+					.into_iter()
+					.map(|rule| {
+						Regex::new(&rule.pattern)
+							.map(|regex| (regex, rule.replacement))
+							.map_err(|error| error.to_string())
+					})
+					.collect()
+			})
+			.await
+			.map(Vec::as_slice)
+			.map_err(|error: String| {
+				tracing::warn!(%error, "couldn't load the redaction rules");
+				"Sentry is unavailable right now. Carry on without it.".to_owned()
+			})
+	}
+
+	/// Runs `lookup` and redacts what comes back, so nothing reaches the model
+	/// unless the redaction rules are loaded.
+	async fn redacted(
+		&self,
+		lookup: impl Future<Output = Result<String, String>>
+	) -> Result<String, String> {
+		let rules = self.rules().await?;
+		let apply = |text: String| {
+			rules.iter().fold(text, |text, (regex, replacement)| {
+				regex.replace_all(&text, NoExpand(replacement)).into_owned()
+			})
+		};
+		lookup.await.map(apply).map_err(apply)
+	}
+
+	pub async fn search(&self, query: &str) -> Result<String, String> {
+		self.redacted(self.search_raw(query)).await
+	}
+
+	pub async fn read(&self, issue_id: &str) -> Result<String, String> {
+		self.redacted(self.read_raw(issue_id)).await
 	}
 
 	async fn get(&self, path: &str, query: &[(&str, &str)]) -> Result<Value, String> {
@@ -293,7 +371,7 @@ impl Sentry {
 		}
 	}
 
-	pub async fn search(&self, query: &str) -> Result<String, String> {
+	async fn search_raw(&self, query: &str) -> Result<String, String> {
 		let limit = ISSUES.to_string();
 		let found = self
 			.get("issues/", &[
@@ -348,7 +426,7 @@ impl Sentry {
 		self.get(&format!("issues/{id}/"), &[]).await
 	}
 
-	pub async fn read(&self, issue_id: &str) -> Result<String, String> {
+	async fn read_raw(&self, issue_id: &str) -> Result<String, String> {
 		let issue_id = issue_id.trim();
 		let id = if issue_id.chars().all(|c| c.is_ascii_digit()) {
 			issue_id.to_owned()

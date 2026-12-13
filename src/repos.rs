@@ -141,7 +141,8 @@ impl Repos {
 			let parent = dir.parent().unwrap_or(&self.root);
 			fs::create_dir_all(parent).map_err(|error| error.to_string())?;
 			let url = format!("https://github.com/{repo}.git");
-			let target = dir.to_string_lossy().into_owned();
+			// git runs in `parent`, so the target is the bare folder name.
+			let target = repo.rsplit('/').next().unwrap_or(&repo);
 			if let Err(error) = git(
 				parent,
 				&[
@@ -152,7 +153,7 @@ impl Repos {
 					"--no-tags",
 					"-q",
 					&url,
-					&target
+					target
 				],
 				CLONE_LIMIT
 			)
@@ -274,25 +275,28 @@ impl Repos {
 		for owner in owners.flatten() {
 			for entry in fs::read_dir(owner.path()).into_iter().flatten().flatten() {
 				let dir = entry.path();
+				let repo = format!(
+					"{}/{}",
+					owner.file_name().to_string_lossy(),
+					entry.file_name().to_string_lossy()
+				);
+				let lock = self.lock(&repo);
+				let _held = lock.lock().await;
 				let git_dir = dir.join(".git");
+				// Only folders a finished clone stamped are ours: anything else
+				// is someone else's data or a clone still running.
+				if !git_dir.join(FETCHED).is_file() {
+					continue;
+				}
 				let used = age(&git_dir.join(USED));
 				if used.is_none_or(|used| used > EVICT_AFTER) {
 					if let Err(error) = fs::remove_dir_all(&dir) {
 						tracing::warn!(dir = %dir.display(), %error, "couldn't remove an unused repo");
 					}
-					continue;
-				}
-				if used.is_some_and(|used| used <= KEEP_WARM) {
-					let repo = format!(
-						"{}/{}",
-						owner.file_name().to_string_lossy(),
-						entry.file_name().to_string_lossy()
-					);
-					let lock = self.lock(&repo);
-					let _held = lock.lock().await;
-					if let Err(error) = self.refresh(&dir).await {
-						tracing::info!(repo, %error, "couldn't refresh a repo");
-					}
+				} else if used.is_some_and(|used| used <= KEEP_WARM)
+					&& let Err(error) = self.refresh(&dir).await
+				{
+					tracing::info!(repo, %error, "couldn't refresh a repo");
 				}
 			}
 		}

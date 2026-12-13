@@ -43,6 +43,10 @@ fn due_at(ready_at: Option<&Value>) -> Instant {
 	now + wait.max(SETTLE)
 }
 
+fn wake_of(data: &Value, key: &str) -> Option<String> {
+	data.get(key).and_then(Value::as_str).map(str::to_owned)
+}
+
 fn ticket_of(data: &Value) -> Option<Uuid> {
 	data.get("ticket_id")
 		.and_then(Value::as_str)
@@ -71,7 +75,7 @@ pub async fn catch_up(agent: &Agent, scheduler: &Scheduler) {
 					== Some("message"))
 				.then(|| item.get("ready_at"))
 				.flatten();
-				if scheduler.schedule(ticket_id, due_at(ready)) {
+				if scheduler.schedule(ticket_id, due_at(ready), wake_of(item, "wake")) {
 					picked += 1;
 				}
 			}
@@ -103,7 +107,8 @@ fn dispatch(name: &str, data: &str, scheduler: &Scheduler) -> bool {
 		Instant::now() + SETTLE
 	};
 	tracing::debug!(event = name, ticket = %ticket_id, "event");
-	scheduler.schedule(ticket_id, due);
+	let wake = (name == "wake").then(|| wake_of(&data, "reason")).flatten();
+	scheduler.schedule(ticket_id, due, wake);
 	false
 }
 

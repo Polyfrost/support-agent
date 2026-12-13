@@ -126,7 +126,9 @@ struct Turn<'a> {
 	delivery: Option<String>,
 	wrote: bool,
 	handed: bool,
-	last_request: Option<(Model, Value, Instant)>
+	last_request: Option<(Model, Value, Instant)>,
+	/// Why the backend woke this ticket, such as "audit" for the daily check.
+	wake: Option<String>
 }
 
 fn ends_turn(error: &ToolError) -> bool {
@@ -368,24 +370,6 @@ impl Turn<'_> {
 				Ok(None)
 			}
 		}
-	}
-
-	/// The reason the backend woke this ticket, such as "audit" for the daily
-	/// check, when no finished turn has covered that wake yet.
-	async fn wake(&self) -> Option<String> {
-		let work = self
-			.optional("support_agent_work", json!({}))
-			.await
-			.ok()??;
-		work.as_array()?
-			.iter()
-			.find(|item| {
-				item.get("ticket_id").and_then(Value::as_str)
-					== Some(self.ticket_id.to_string().as_str())
-			})?
-			.get("wake")?
-			.as_str()
-			.map(str::to_owned)
 	}
 
 	async fn acknowledge(
@@ -852,9 +836,15 @@ impl Turn<'_> {
 						.await,
 				_ => self.agent.mods.decompile(&jar(), text("class")).await
 			};
+			let source = match name.as_str() {
+				"search_code" | "find_files" | "read_code" => "github",
+				"read_spark" => "spark",
+				"search_sentry" | "read_sentry_issue" => "sentry",
+				_ => "mod"
+			};
 			return Ok(match result {
-				Ok(found) => tool_result(&id, &found, false),
-				Err(error) => tool_result(&id, &error, true)
+				Ok(found) => tool_result(&id, &render::wrap(source, &found), false),
+				Err(error) => tool_result(&id, &render::wrap(source, &error), true)
 			});
 		}
 		let Some(route) = tools::route(&name, &input, self.ticket_id, self.turn_id)
@@ -984,7 +974,7 @@ impl Turn<'_> {
 		let mut ticket = self
 			.read("get_support_agent_ticket", json!({ "id": self.ticket_id }))
 			.await?;
-		if let Some(wake) = self.wake().await
+		if let Some(wake) = self.wake.clone()
 			&& let Some(fields) = ticket.as_object_mut()
 		{
 			fields.insert("wake".to_owned(), Value::String(wake));
@@ -1116,7 +1106,11 @@ fn start_failure(failure: CallFailure) -> Disposition {
 	}
 }
 
-pub async fn run(agent: Arc<Agent>, ticket_id: Uuid) -> Disposition {
+pub async fn run(
+	agent: Arc<Agent>,
+	ticket_id: Uuid,
+	wake: Option<String>
+) -> Disposition {
 	agent.keepalive.forget(ticket_id);
 	let started = match agent
 		.backend
@@ -1185,7 +1179,8 @@ pub async fn run(agent: Arc<Agent>, ticket_id: Uuid) -> Disposition {
 		delivery: None,
 		wrote: false,
 		handed: false,
-		last_request: None
+		last_request: None,
+		wake
 	};
 	tracing::info!(
 		ticket = %ticket_id,
