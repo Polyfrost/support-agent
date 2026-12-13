@@ -352,12 +352,17 @@ impl Repos {
 		))
 	}
 
-	async fn warm(&self) {
+	async fn warm(&self, shutdown: &watch::Receiver<bool>) {
 		let Ok(owners) = fs::read_dir(&self.root) else {
 			return;
 		};
 		for owner in owners.flatten() {
 			for entry in fs::read_dir(owner.path()).into_iter().flatten().flatten() {
+				// Checked between repos only: killing git mid-reset leaves an
+				// index.lock that breaks every later refresh.
+				if *shutdown.borrow() {
+					return;
+				}
 				// A clone still in progress.
 				if entry.file_name().to_string_lossy().starts_with('.') {
 					continue;
@@ -392,7 +397,7 @@ impl Repos {
 
 pub async fn warm(agent: Arc<Agent>, mut shutdown: watch::Receiver<bool>) {
 	loop {
-		agent.repos.warm().await;
+		agent.repos.warm(&shutdown).await;
 		tokio::select! {
 			() = sleep(WARM_EVERY) => {}
 			_ = shutdown.changed() => return

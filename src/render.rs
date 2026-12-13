@@ -233,7 +233,16 @@ fn tracked(ticket: &Value) -> String {
 				.get("snooze_release")
 				.filter(|release| !release.is_null())
 			{
-				let _ = write!(line, " release=\"{}\"", attr(&text(release, "version")));
+				let _ = write!(
+					line,
+					" release=\"{}\" release_project=\"{}\"",
+					attr(&text(release, "version")),
+					attr(&text(release, "project_id"))
+				);
+				let mod_id = text(release, "mod_id");
+				if !mod_id.is_empty() {
+					let _ = write!(line, " release_mod=\"{}\"", attr(&mod_id));
+				}
 			}
 			let _ = write!(
 				line,

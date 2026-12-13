@@ -604,32 +604,38 @@ impl Turn<'_> {
 		}
 		let tail_from =
 			total.map(|total| total.saturating_sub(TAIL_LINES - 1).max(HEAD_LINES + 1));
-		let mut ranges: Vec<(String, Value)> = GREPS
-			.iter()
-			.map(|needle| {
-				let mut range = json!({ "from": HEAD_LINES + 1, "grep": needle });
-				if let Some(tail_from) = tail_from {
-					range["to"] = json!(tail_from - 1);
-				}
-				(format!("lines containing \"{needle}\""), range)
-			})
-			.collect();
+		// The tail is fetched first so noisy greps can't spend the log budget
+		// before it, and written last so trim_middle keeps it.
+		let mut ranges: Vec<(String, Value)> = Vec::new();
 		if let (Some(total), Some(tail_from)) = (total, tail_from) {
 			ranges.push((
 				format!("lines {tail_from} to {total}"),
 				json!({ "from": tail_from, "to": total })
 			));
 		}
+		let tail_label = ranges.first().map(|(label, _)| label.clone());
+		ranges.extend(GREPS.iter().map(|needle| {
+			let mut range = json!({ "from": HEAD_LINES + 1, "grep": needle });
+			if let Some(tail_from) = tail_from {
+				range["to"] = json!(tail_from - 1);
+			}
+			(format!("lines containing \"{needle}\""), range)
+		}));
+		let mut tail = String::new();
 		for (label, range) in ranges {
 			match fetch(range).await {
 				Ok(slice) if withheld(&slice) => return Err(TurnError::HandedOff),
 				Ok(slice) if slice.get("matches").and_then(Value::as_u64) == Some(0) => {}
 				Ok(slice) => {
-					let _ = writeln!(
-						text,
-						"=== {label} ===\n{}",
+					let part = format!(
+						"=== {label} ===\n{}\n",
 						render::flatten(&slice_text(&slice))
 					);
+					if tail_label.as_ref() == Some(&label) {
+						tail = part;
+					} else {
+						text.push_str(&part);
+					}
 				}
 				Err(CallFailure::Tool(error)) if ends_turn(&error) => {
 					return Err(TurnError::Stale);
@@ -640,6 +646,7 @@ impl Turn<'_> {
 				}
 			}
 		}
+		text.push_str(&tail);
 		Ok(Some(text))
 	}
 
