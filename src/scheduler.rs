@@ -122,19 +122,24 @@ impl Scheduler {
 			let later = |slot: &mut Slot, at: Instant| {
 				slot.due = Some(slot.due.map_or(at, |current| current.min(at)));
 			};
-			match disposition {
-				Disposition::RetryAfter(wait) => later(slot, now + wait),
+			let retry = match disposition {
+				Disposition::RetryAfter(wait) => {
+					later(slot, now + wait);
+					true
+				}
 				Disposition::Failed if !slot.retried => {
 					slot.retried = true;
 					later(slot, now + RETRY_AFTER_FAILURE);
+					true
 				}
 				Disposition::Done | Disposition::Drop | Disposition::Failed => {
 					slot.retried = false;
+					false
 				}
-			}
-			// A ticket scheduled during the turn has a new event, and its own
-			// reason; only a retry keeps this turn's reason.
-			if slot.due.is_some() && !slot.recheck {
+			};
+			// A retry hasn't handled this turn's reason yet, so it keeps it unless
+			// a newer event brought its own. A finished turn's reason is spent.
+			if retry {
 				slot.wake = slot.wake.take().or(wake);
 			}
 			if slot.due.is_none() && !slot.retried {
@@ -226,6 +231,21 @@ mod tests {
 		assert_eq!(scheduler.take_due(retry, 1)[0].2.as_deref(), Some("audit"));
 		scheduler.finish(ticket, Disposition::Done, None);
 		assert!(scheduler.next_due().is_none());
+	}
+
+	#[test]
+	fn failed_turn_keeps_its_reason_through_a_new_event() {
+		let scheduler = Scheduler::new(None);
+		let ticket = Uuid::now_v7();
+		let now = Instant::now();
+		scheduler.schedule(ticket, now, Some("audit".to_owned()));
+		scheduler.take_due(now, 1);
+		scheduler.schedule(ticket, now, None);
+		scheduler.finish(ticket, Disposition::Failed, Some("audit".to_owned()));
+		assert_eq!(
+			scheduler.take_due(now, 1),
+			vec![(ticket, true, Some("audit".to_owned()))]
+		);
 	}
 
 	#[test]

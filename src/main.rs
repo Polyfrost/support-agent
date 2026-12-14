@@ -175,6 +175,7 @@ async fn main() -> ExitCode {
 	let _ = poll.await;
 	let _ = keepalive.await;
 	let _ = library.await;
+	repos.abort();
 	let _ = repos.await;
 	let _ = turns.await;
 	agent.backend.close().await;

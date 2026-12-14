@@ -442,6 +442,8 @@ impl Turn<'_> {
 			|| is_set(ticket, "audit_finding")
 			|| is_set(ticket, "wake")
 			|| !items(ticket, "whispers").is_empty()
+			|| !items(ticket, "tracked_issues").is_empty()
+			|| !items(ticket, "issues").is_empty()
 			|| items(ticket, "messages")
 				.iter()
 				.any(|message| matches!(kind_of(message), "agent" | "staff"))
@@ -461,13 +463,17 @@ impl Turn<'_> {
 			.iter()
 			.filter(|entry| entry.get("stale").and_then(Value::as_bool) != Some(true))
 			.filter(|entry| {
-				// Macro tags and file requests are only applied by Sonnet.
+				// Macro tags, file requests and statuses other than `resolved` are
+				// only applied by Sonnet; this path can only resolve.
 				["tags", "requests"].iter().all(|key| {
 					entry
 						.pointer(&format!("/actions/{key}"))
 						.and_then(Value::as_array)
 						.is_none_or(Vec::is_empty)
-				})
+				}) && entry
+					.pointer("/actions/status")
+					.and_then(Value::as_str)
+					.is_none_or(|status| status == "resolved")
 			})
 			.collect();
 		if entries.is_empty() {
@@ -548,8 +554,9 @@ impl Turn<'_> {
 		}
 	}
 
-	/// Resolves the ticket when the macro sets a resolution. Only fresh tickets
-	/// reach the macro path, so no tracked issue blocks `resolved`. The reply
+	/// Resolves the ticket when the macro sets a resolution. Tickets with
+	/// tracked or linked issues never reach the macro path, so none blocks
+	/// `resolved`. The reply
 	/// is already out, so a failure is only logged: the ticket stays open with
 	/// the macro reply and the next wake or audit picks it up.
 	async fn resolve_by_macro(&self, chosen: &Value) {
@@ -637,9 +644,20 @@ impl Turn<'_> {
 			}
 			(format!("lines containing \"{needle}\""), range)
 		}));
+		let bytes_left =
+			|slice: &Value| slice.get("log_bytes_left").and_then(Value::as_u64);
+		let floor = bytes_left(&head).map(|left| left / 2);
+		let mut left = bytes_left(&head);
 		let mut tail = String::new();
 		for (label, range) in ranges {
-			match fetch(range).await {
+			if left.zip(floor).is_some_and(|(left, floor)| left < floor) {
+				break;
+			}
+			let result = fetch(range).await;
+			if let Ok(slice) = &result {
+				left = bytes_left(slice).or(left);
+			}
+			match result {
 				Ok(slice) if withheld(&slice) => return Err(TurnError::HandedOff),
 				Ok(slice) if slice.get("matches").and_then(Value::as_u64) == Some(0) => {}
 				Ok(slice) => {

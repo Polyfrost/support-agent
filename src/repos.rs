@@ -7,6 +7,8 @@ use std::{
 	time::{Duration, SystemTime}
 };
 
+use reqwest::{Client, StatusCode, header};
+use serde_json::Value;
 use tokio::{
 	io::AsyncReadExt,
 	process::Command,
@@ -15,13 +17,15 @@ use tokio::{
 };
 use uuid::Uuid;
 
-use crate::agent::Agent;
+use crate::{agent::Agent, mods::USER_AGENT};
 
 const FETCHED: &str = "support-agent-fetched";
 const USED: &str = "support-agent-used";
 const CLONE_LIMIT: Duration = Duration::from_secs(180);
 const GIT_LIMIT: Duration = Duration::from_secs(60);
 const WARM_EVERY: Duration = Duration::from_mins(30);
+const FRESH: Duration = Duration::from_mins(60);
+const MAX_REPO_KB: u64 = 200 * 1024;
 const KEEP_WARM: Duration = Duration::from_hours(72);
 const EVICT_AFTER: Duration = Duration::from_hours(14 * 24);
 const SEARCH_LINES: usize = 200;
@@ -32,7 +36,7 @@ const OUTPUT_CAP: usize = 4 * 1024 * 1024;
 const ERROR_CAP: u64 = 16 * 1024;
 
 /// Shallow clones of public GitHub repos for the code tools. A repo is cloned
-/// on first use and fetched again on use once it's older than `fresh`; ones
+/// on first use and fetched again on use once it's older than `FRESH`; ones
 /// used in the last three days are kept fetched in the background, and ones
 /// unused for two weeks are deleted.
 ///
@@ -41,7 +45,7 @@ const ERROR_CAP: u64 = 16 * 1024;
 /// path without it is left alone.
 pub struct Repos {
 	root: PathBuf,
-	fresh: Duration,
+	http: Client,
 	locks: StdMutex<HashMap<String, Arc<Mutex<()>>>>
 }
 
@@ -155,10 +159,10 @@ async fn git(cwd: &Path, args: &[&str], limit: Duration) -> Result<Output, Strin
 }
 
 impl Repos {
-	pub fn new(root: PathBuf, fresh: Duration) -> Self {
+	pub fn new(root: PathBuf, http: Client) -> Self {
 		Self {
 			root,
-			fresh,
+			http,
 			locks: StdMutex::default()
 		}
 	}
@@ -171,6 +175,9 @@ impl Repos {
 	}
 
 	async fn refresh(&self, dir: &Path) -> Result<(), String> {
+		for lock in ["index.lock", "shallow.lock"] {
+			let _ = fs::remove_file(dir.join(".git").join(lock));
+		}
 		git(
 			dir,
 			&["fetch", "--depth", "1", "--no-tags", "origin", "HEAD"],
@@ -195,7 +202,7 @@ impl Repos {
 		let dir = self.root.join(&repo);
 		let marker = dir.join(".git").join(FETCHED);
 		if marker.is_file() {
-			if age(&marker).is_none_or(|age| age > self.fresh)
+			if age(&marker).is_none_or(|age| age > FRESH)
 				&& let Err(error) = self.refresh(&dir).await
 			{
 				tracing::info!(repo, %error, "couldn't fetch a repo, using the copy on disk");
@@ -204,10 +211,38 @@ impl Repos {
 			tracing::warn!(dir = %dir.display(), "a repo's folder isn't one the agent cloned, leaving it alone");
 			return Err(format!("couldn't read {repo} right now"));
 		} else {
+			self.check_size(&repo).await?;
 			self.clone_repo(&repo, &dir).await?;
 		}
 		stamp(&dir.join(".git").join(USED));
 		Ok((dir, held))
+	}
+
+	async fn check_size(&self, repo: &str) -> Result<(), String> {
+		let response = self
+			.http
+			.get(format!("https://api.github.com/repos/{repo}"))
+			.header(header::USER_AGENT, USER_AGENT)
+			.header(header::ACCEPT, "application/vnd.github+json")
+			.timeout(GIT_LIMIT)
+			.send()
+			.await
+			.map_err(|error| format!("couldn't reach GitHub: {}", error.without_url()))?;
+		if response.status() == StatusCode::NOT_FOUND {
+			return Err(format!("{repo} is private or doesn't exist"));
+		}
+		let size = response
+			.error_for_status()
+			.map_err(|error| format!("couldn't look up {repo}: {}", error.without_url()))?
+			.json::<Value>()
+			.await
+			.ok()
+			.and_then(|info| info.get("size")?.as_u64())
+			.ok_or_else(|| format!("couldn't look up {repo}'s size"))?;
+		if size > MAX_REPO_KB {
+			return Err(format!("{repo} is too big to clone ({} MB)", size / 1024));
+		}
+		Ok(())
 	}
 
 	/// Clones into a fresh folder next to `dir` and moves it into place only
@@ -359,13 +394,23 @@ impl Repos {
 		};
 		for owner in owners.flatten() {
 			for entry in fs::read_dir(owner.path()).into_iter().flatten().flatten() {
-				// Checked between repos only: killing git mid-reset leaves an
-				// index.lock that breaks every later refresh.
+				// Checked between repos so shutdown rarely has to kill git.
 				if *shutdown.borrow() {
 					return;
 				}
-				// A clone still in progress.
-				if entry.file_name().to_string_lossy().starts_with('.') {
+				let name = entry.file_name();
+				if name.to_string_lossy().starts_with('.') {
+					// A clone the process died or was cancelled during. Newer ones
+					// may still be running.
+					if name
+						.to_string_lossy()
+						.strip_prefix(".clone-")
+						.is_some_and(|id| Uuid::parse_str(id).is_ok())
+						&& age(&entry.path()).is_some_and(|age| age > CLONE_LIMIT * 2)
+						&& let Err(error) = fs::remove_dir_all(entry.path())
+					{
+						tracing::warn!(dir = %entry.path().display(), %error, "couldn't remove an abandoned clone");
+					}
 					continue;
 				}
 				let dir = entry.path();

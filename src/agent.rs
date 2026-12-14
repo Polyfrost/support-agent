@@ -155,7 +155,7 @@ impl Agent {
 		http: Client,
 		run_id: Uuid
 	) -> Self {
-		let repos = Repos::new(config.repos_dir.clone(), Duration::from_mins(30));
+		let repos = Repos::new(config.repos_dir.clone(), http.clone());
 		let sentry = Sentry::new(
 			http.clone(),
 			config.sentry.take(),

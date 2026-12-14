@@ -673,11 +673,12 @@ impl Mods {
 							|| text(version, "id") == wanted
 					})
 					.or_else(|| {
-						versions.iter().find(|version| {
+						let mut near = versions.iter().filter(|version| {
 							text(version, "version_number")
 								.split(['-', '+', '_'])
 								.any(|part| part == core)
-						})
+						});
+						near.next().filter(|_| near.next().is_none())
 					})
 			}
 			None => versions.first()

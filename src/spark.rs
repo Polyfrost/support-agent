@@ -1,6 +1,7 @@
 use std::{
 	collections::{HashMap, HashSet, VecDeque},
 	fmt::Write,
+	hash::Hash,
 	io::Read,
 	iter,
 	time::Duration
@@ -15,6 +16,7 @@ use crate::mods::{USER_AGENT, read_capped};
 const BYTEBIN: &str = "https://bytebin.lucko.me/";
 const SAMPLER_TYPE: &str = "application/x-spark-sampler";
 const MAX_BYTES: usize = 30 * 1024 * 1024;
+const MAX_AUDITED_HOOKS: usize = 64;
 const DOWNLOAD_LIMIT: Duration = Duration::from_secs(45);
 const BAD: &str = "the profile isn't a valid spark sampler file";
 const GL_NATIVE: &str = "gl-native";
@@ -323,7 +325,8 @@ struct Thread {
 	method: Vec<String>,
 	source: Vec<String>,
 	class_source: Vec<Option<String>>,
-	hook: Vec<Option<(String, String)>>
+	hook: Vec<Option<(String, String)>>,
+	hook_nested: Vec<bool>
 }
 
 struct Pass {
@@ -423,7 +426,7 @@ impl Thread {
 			.collect();
 		let self_total: f64 = own.iter().filter(|ms| **ms > 0.0).sum();
 		let wall: f64 = node.doubles(4).iter().sum();
-		Ok(Self {
+		let mut thread = Self {
 			wall: if wall > 0.0 { wall } else { self_total },
 			class_source: class
 				.iter()
@@ -436,8 +439,11 @@ impl Thread {
 			parent,
 			class,
 			method,
-			source
-		})
+			source,
+			hook_nested: Vec::new()
+		};
+		thread.hook_nested = thread.repeats(|at| thread.hook[at].as_ref());
+		Ok(thread)
 	}
 
 	fn len(&self) -> usize { self.total.len() }
@@ -481,6 +487,34 @@ impl Thread {
 		iter::successors(self.parent[at], |parent| self.parent[*parent])
 	}
 
+	fn repeats<K: Hash + Eq>(&self, key: impl Fn(usize) -> Option<K>) -> Vec<bool> {
+		let mut out = vec![false; self.len()];
+		let mut open: HashMap<K, usize> = HashMap::new();
+		let mut stack: Vec<(usize, bool)> = (0..self.len())
+			.filter(|at| self.parent[*at].is_none())
+			.map(|at| (at, false))
+			.collect();
+		while let Some((at, leaving)) = stack.pop() {
+			let key = key(at);
+			if leaving {
+				if let Some(key) = key
+					&& let Some(count) = open.get_mut(&key)
+				{
+					*count -= 1;
+				}
+				continue;
+			}
+			if let Some(key) = key {
+				let count = open.entry(key).or_insert(0);
+				out[at] = *count > 0;
+				*count += 1;
+			}
+			stack.push((at, true));
+			stack.extend(self.kids[at].iter().map(|kid| (*kid, false)));
+		}
+		out
+	}
+
 	fn subtree(&self, root: usize) -> Vec<usize> {
 		let mut out = Vec::new();
 		let mut stack = vec![root];
@@ -492,8 +526,9 @@ impl Thread {
 	}
 
 	fn top_instances(&self, matches: impl Fn(usize) -> bool) -> Vec<usize> {
+		let nested = self.repeats(|at| matches(at).then_some(()));
 		(0..self.len())
-			.filter(|at| matches(*at) && !self.ancestors(*at).any(&matches))
+			.filter(|at| matches(*at) && !nested[*at])
 			.collect()
 	}
 
@@ -555,11 +590,10 @@ impl Thread {
 					.or_insert(next)
 			})
 			.collect();
+		let nested = self.repeats(|at| Some(key[at]));
 		let mut sums = vec![0.0; ids.len()];
 		for at in 0..self.len() {
-			if !self.is_glue(at)
-				&& !self.ancestors(at).any(|parent| key[parent] == key[at])
-			{
+			if !self.is_glue(at) && !nested[at] {
 				sums[key[at]] += self.total[at];
 			}
 		}
@@ -641,9 +675,7 @@ impl Thread {
 		for at in self.subtree(root) {
 			if let Some(hook) = &self.hook[at]
 				&& self.total[at] >= min_ms
-				&& !self
-					.ancestors(at)
-					.any(|parent| self.hook[parent].as_ref() == Some(hook))
+				&& !self.hook_nested[at]
 			{
 				*found.entry(format!("{}${}", hook.0, hook.1)).or_insert(0.0) +=
 					self.total[at];
@@ -735,9 +767,7 @@ impl Thread {
 		let mut tops: HashMap<&(String, String), Vec<usize>> = HashMap::new();
 		for at in 0..self.len() {
 			if let Some(hook) = &self.hook[at]
-				&& !self
-					.ancestors(at)
-					.any(|parent| self.hook[parent].as_ref() == Some(hook))
+				&& !self.hook_nested[at]
 			{
 				tops.entry(hook)
 					.or_insert_with(|| {
@@ -747,13 +777,16 @@ impl Thread {
 					.push(at);
 			}
 		}
+		let mut ranked: Vec<(&(String, String), f64)> = order
+			.into_iter()
+			.map(|hook| (hook, tops[hook].iter().map(|at| self.total[*at]).sum()))
+			.filter(|(_, inclusive)| *inclusive > 0.0 && self.pct(*inclusive) >= min_pct)
+			.collect();
+		ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
+		ranked.truncate(MAX_AUDITED_HOOKS);
 		let mut rows = Vec::new();
-		for hook in order {
+		for (hook, inclusive) in ranked {
 			let nodes = &tops[hook];
-			let inclusive: f64 = nodes.iter().map(|at| self.total[*at]).sum();
-			if self.pct(inclusive) < min_pct || inclusive <= 0.0 {
-				continue;
-			}
 			let (mut original, mut own) = (0.0, 0.0);
 			for &root in nodes {
 				let mut stack: Vec<(usize, bool)> =
@@ -889,14 +922,30 @@ fn is_library(name: &str, authored: bool) -> bool {
 		|| matches!(name, "java" | "minecraft" | "fabricloader" | "mixinextras")
 }
 
-/// Memory and GC flags only: the rest of the JVM line carries paths with the
-/// player's name.
+/// `-X` size flags and `-XX` flags whose name and value are plain words or
+/// numbers: the rest of the JVM line carries paths, and values such as
+/// `-XX:OnError=` can carry commands or emails.
 fn jvm_flags(args: &str) -> String {
+	let plain = |text: &str| {
+		!text.is_empty() && text.chars().all(|c| c.is_ascii_alphanumeric() || c == '.')
+	};
 	args.split_whitespace()
 		.filter(|flag| {
-			flag.starts_with("-X")
-				&& !flag.contains(['/', '\\'])
-				&& !flag.contains("Path")
+			if let Some(size) = flag
+				.strip_prefix("-Xmx")
+				.or_else(|| flag.strip_prefix("-Xms"))
+				.or_else(|| flag.strip_prefix("-Xmn"))
+				.or_else(|| flag.strip_prefix("-Xss"))
+			{
+				return plain(size);
+			}
+			let Some(option) = flag.strip_prefix("-XX:") else {
+				return false;
+			};
+			match option.split_once('=') {
+				Some((name, value)) => plain(name) && plain(value),
+				None => plain(option.trim_start_matches(['+', '-']))
+			}
 		})
 		.collect::<Vec<_>>()
 		.join(" ")
@@ -1051,7 +1100,8 @@ fn location(out: &mut String, thread: &Thread) {
 	} else if world > 0.0 {
 		"in a world"
 	} else {
-		"no world rendering seen"
+		"unknown: no world frames matched (profiles from before 26.1 use obfuscated \
+		 names, so this says nothing about where the player was)"
 	};
 	let _ = writeln!(
 		out,
@@ -1403,7 +1453,7 @@ fn decode(id: &str, data: Vec<u8>) -> Result<String, String> {
 
 #[cfg(test)]
 mod tests {
-	use super::{decode, integrated_gpu, is_library, profile_id};
+	use super::{MAX_AUDITED_HOOKS, Thread, decode, integrated_gpu, is_library, jvm_flags, profile_id};
 
 	#[test]
 	fn links_are_checked() {
@@ -1433,6 +1483,63 @@ mod tests {
 		assert!(!is_library("entity_model_features", true));
 		assert!(is_library("fabric-api-base-v1", true));
 		assert!(!is_library("sodium", false));
+	}
+
+	#[test]
+	fn jvm_flags_keep_only_plain_values() {
+		assert_eq!(
+			jvm_flags(
+				"-Xmx4G -Xss2m -XX:+UseG1GC -XX:MaxGCPauseMillis=50 \
+				 -XX:OnError=mail_bob@example.com -Xlog:gc:file=gc.log \
+				 -XX:HeapDumpPath=/home/bob -Dfoo=bar"
+			),
+			"-Xmx4G -Xss2m -XX:+UseG1GC -XX:MaxGCPauseMillis=50"
+		);
+	}
+
+	#[test]
+	fn deep_chains_stay_linear() {
+		let count = 200_000;
+		let thread = Thread {
+			wall: 1.0,
+			total: vec![1.0; count],
+			own: vec![0.0; count],
+			kids: (0..count)
+				.map(|at| if at + 1 < count { vec![at + 1] } else { Vec::new() })
+				.collect(),
+			parent: (0..count).map(|at| at.checked_sub(1)).collect(),
+			class: vec!["a.B".to_owned(); count],
+			method: vec!["run".to_owned(); count],
+			source: vec!["mod".to_owned(); count],
+			class_source: vec![None; count],
+			hook: vec![None; count],
+			hook_nested: vec![false; count]
+		};
+		assert_eq!(thread.top_total(), Vec::new());
+		assert_eq!(thread.top_instances(|at| thread.method[at] == "run"), vec![0]);
+	}
+
+	#[test]
+	fn distinct_nested_hooks_stay_bounded() {
+		let count = 20_000;
+		let thread = Thread {
+			wall: 1.0,
+			total: vec![1.0; count],
+			own: vec![0.0; count],
+			kids: (0..count)
+				.map(|at| if at + 1 < count { vec![at + 1] } else { Vec::new() })
+				.collect(),
+			parent: (0..count).map(|at| at.checked_sub(1)).collect(),
+			class: vec!["a.B".to_owned(); count],
+			method: vec!["run".to_owned(); count],
+			source: vec!["mod".to_owned(); count],
+			class_source: vec![None; count],
+			hook: (0..count)
+				.map(|at| Some((format!("mod{at}"), "deferRender".to_owned())))
+				.collect(),
+			hook_nested: vec![false; count]
+		};
+		assert_eq!(thread.audit_hooks(1.0).len(), MAX_AUDITED_HOOKS);
 	}
 
 	/// Figures from `spark_analyze.py` on the same profile.
