@@ -3,7 +3,7 @@ use std::{fmt::Write, sync::Arc, time::Duration};
 use chrono::{DateTime, FixedOffset};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use tokio::time::{Instant, sleep, timeout_at};
+use tokio::time::{Instant, timeout_at};
 use uuid::Uuid;
 
 use crate::{
@@ -18,7 +18,6 @@ use crate::{
 
 const TURN_LIMIT: Duration = Duration::from_secs(285);
 const MAX_STEPS: usize = 40;
-const MAX_NOTE_LINES: usize = 40;
 const SCREENING_WAIT: Duration = Duration::from_secs(15);
 const OVER_BUDGET_CALLS: u32 = 2;
 const MAIN_MAX_TOKENS: u32 = 16_000;
@@ -40,9 +39,6 @@ const GREPS: [&str; 10] = [
 const RAW_CHARS: usize = 40_000;
 const DIGEST_CACHE: usize = 200;
 const MACRO_PREVIEW: usize = 600;
-const RESOLVE_ATTEMPTS: u32 = 3;
-const RESOLVE_WAIT: Duration = Duration::from_secs(2);
-const RESOLVE_MAX_WAIT: Duration = Duration::from_secs(10);
 const BUDGET_NOTE: &str =
 	"This turn's reading budget is used up. Stop reading and reply with what you have.";
 const ATTACHMENT_TEXT: &str = "support_agent_attachment_text";
@@ -527,10 +523,15 @@ impl Turn<'_> {
 			}
 			body
 		};
+		let resolves = chosen
+			.pointer("/actions/resolution")
+			.and_then(Value::as_str)
+			.is_some_and(|resolution| !resolution.is_empty());
 		let body = json!({
 			"turn_id": self.turn_id,
 			"content": content,
-			"macro_id": id
+			"macro_id": id,
+			"macro_resolve": resolves
 		});
 		match self
 			.agent
@@ -545,7 +546,6 @@ impl Turn<'_> {
 				self.note_reply(&sent);
 				self.ran_model = Model::Haiku;
 				tracing::info!(ticket = %self.ticket_id, "Haiku picked a macro");
-				self.resolve_by_macro(ticket, chosen).await;
 				Ok(Some(self.outcome()))
 			}
 			Err(CallFailure::Tool(error)) if ends_turn(&error) => Err(TurnError::Stale),
@@ -555,67 +555,6 @@ impl Turn<'_> {
 				tracing::warn!(%error, "the macro reply failed, handing the turn to Sonnet");
 				Ok(None)
 			}
-		}
-	}
-
-	/// Resolves the ticket when the macro sets a resolution. Tickets with
-	/// tracked or linked issues never reach the macro path, so none blocks
-	/// `resolved`. The reply is already out, so only the update is retried, a
-	/// few times within this turn, on a connection error, 429 or 5xx. If it
-	/// still fails, the resolve goes into the notes as an overdue promise: the
-	/// daily audit only looks at tickets with notes, and the next turn reads them.
-	async fn resolve_by_macro(&self, ticket: &Value, chosen: &Value) {
-		let Some(actions) = chosen.get("actions") else {
-			return;
-		};
-		let resolution = render::text(actions, "resolution");
-		if resolution.is_empty() {
-			return;
-		}
-		let mut update = json!({
-			"turn_id": self.turn_id,
-			"status": "resolved",
-			"resolution": resolution
-		});
-		let detail =
-			render::unescape(render::unwrap(&render::text(actions, "resolution_detail")));
-		if !detail.is_empty() {
-			update["resolution_detail"] = json!(detail);
-		}
-		let Err(error) = self.update_ticket(update).await else {
-			return;
-		};
-		tracing::warn!(ticket = %self.ticket_id, %error, "couldn't resolve the ticket after a macro");
-		let notes = failed_resolve_notes(
-			&render::unescape(render::unwrap(&render::text(ticket, "agent_notes"))),
-			&resolution,
-			&detail
-		);
-		if let Err(error) = self
-			.update_ticket(json!({ "turn_id": self.turn_id, "agent_notes": notes }))
-			.await
-		{
-			tracing::warn!(ticket = %self.ticket_id, %error, "couldn't note the failed resolve either");
-		}
-	}
-
-	async fn update_ticket(&self, body: Value) -> Result<(), CallFailure> {
-		let arguments = json!({ "id": self.ticket_id, "body": body });
-		let mut attempt = 1;
-		loop {
-			let Err(error) = self
-				.agent
-				.backend
-				.call("update_support_agent_ticket", arguments.clone())
-				.await
-			else {
-				return Ok(());
-			};
-			match resolve_wait(&error) {
-				Some(wait) if attempt < RESOLVE_ATTEMPTS => sleep(wait).await,
-				_ => return Err(error)
-			}
-			attempt += 1;
 		}
 	}
 
@@ -1198,39 +1137,6 @@ impl Turn<'_> {
 	}
 }
 
-fn failed_resolve_notes(notes: &str, resolution: &str, detail: &str) -> String {
-	let detail = if detail.is_empty() {
-		String::new()
-	} else {
-		format!(" (resolution_detail: {detail})")
-	};
-	let line = format!(
-		"macro-resolve: turn us. The macro reply went out but resolving the ticket \
-		 failed. Open promise, due now: resolve as {resolution}{detail}."
-	);
-	let old: Vec<&str> = notes.trim().lines().collect();
-	let keep = MAX_NOTE_LINES.saturating_sub(line.lines().count());
-	let old = &old[old.len().saturating_sub(keep)..];
-	if old.is_empty() {
-		line
-	} else {
-		format!("{}\n{line}", old.join("\n"))
-	}
-}
-
-fn resolve_wait(failure: &CallFailure) -> Option<Duration> {
-	match failure {
-		CallFailure::Connection(_) => Some(RESOLVE_WAIT),
-		CallFailure::Tool(error) if error.status == 429 || error.status >= 500 => Some(
-			error
-				.retry_after
-				.unwrap_or(RESOLVE_WAIT)
-				.min(RESOLVE_MAX_WAIT)
-		),
-		_ => None
-	}
-}
-
 fn start_failure(failure: CallFailure) -> Disposition {
 	match failure {
 		CallFailure::Tool(error) => match (error.status, error.code.as_str()) {
@@ -1418,56 +1324,4 @@ fn trim_middle(text: &str, limit: usize) -> String {
 		"{head}\n=== {} characters left out, use read_log ===\n{tail}",
 		count - limit
 	)
-}
-
-#[cfg(test)]
-mod tests {
-	use std::time::Duration;
-
-	use super::{
-		MAX_NOTE_LINES, RESOLVE_MAX_WAIT, RESOLVE_WAIT, failed_resolve_notes, resolve_wait
-	};
-	use crate::backend::{CallFailure, ToolError};
-
-	fn tool(status: u16, retry_after: Option<Duration>) -> CallFailure {
-		CallFailure::Tool(ToolError {
-			status,
-			code: String::new(),
-			retry_after,
-			text: String::new()
-		})
-	}
-
-	#[test]
-	fn only_transient_resolve_failures_retry() {
-		assert_eq!(
-			resolve_wait(&CallFailure::Connection(String::new())),
-			Some(RESOLVE_WAIT)
-		);
-		assert_eq!(resolve_wait(&tool(503, None)), Some(RESOLVE_WAIT));
-		assert_eq!(
-			resolve_wait(&tool(429, Some(Duration::from_secs(60)))),
-			Some(RESOLVE_MAX_WAIT)
-		);
-		assert_eq!(resolve_wait(&tool(409, None)), None);
-		assert_eq!(resolve_wait(&tool(400, None)), None);
-	}
-
-	#[test]
-	fn failed_resolve_keeps_old_notes_and_marks_a_due_promise() {
-		let fresh = failed_resolve_notes("", "unsupported", "");
-		assert!(fresh.starts_with("macro-resolve: turn us."));
-		assert!(fresh.ends_with("due now: resolve as unsupported."));
-		let kept = failed_resolve_notes("crash: turn player", "third_party_mod", "Sodium Extra");
-		assert!(kept.starts_with("crash: turn player\nmacro-resolve:"));
-		assert!(kept.ends_with("resolve as third_party_mod (resolution_detail: Sodium Extra)."));
-		let full = (1..=MAX_NOTE_LINES)
-			.map(|n| format!("line {n}"))
-			.collect::<Vec<_>>()
-			.join("\n");
-		let trimmed = failed_resolve_notes(&full, "answered", "");
-		assert_eq!(trimmed.lines().count(), MAX_NOTE_LINES);
-		assert!(trimmed.starts_with("line 2\n"));
-		assert!(trimmed.ends_with("resolve as answered."));
-	}
 }
