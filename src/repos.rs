@@ -298,11 +298,18 @@ impl Repos {
 			.filter(|file| file.to_lowercase().contains(&needle))
 			.take(FIND_FILES)
 			.collect();
-		Ok(if hits.is_empty() {
+		let mut out = if hits.is_empty() {
 			"No files match.".to_owned()
 		} else {
 			hits.join("\n")
-		})
+		};
+		if files.cut {
+			out.push_str(
+				"\n… the file list was cut, so files past it were not searched. Use \
+				 search with a path instead."
+			);
+		}
+		Ok(out)
 	}
 
 	pub async fn read(

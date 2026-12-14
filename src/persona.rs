@@ -138,7 +138,8 @@ pub fn similar<'a>(examples: &'a [Example], query: &str) -> Vec<&'a Example> {
 		let shared: f64 = wanted
 			.iter()
 			.filter(|word| example.words.contains(*word))
-			.map(|word| (total / frequency[word.as_str()] as f64).ln())
+			// 1 + keeps a word shared by every example above zero.
+			.map(|word| (1.0 + total / frequency[word.as_str()] as f64).ln())
 			.sum();
 		shared / (10.0 + example.words.len() as f64).sqrt()
 	};
@@ -220,6 +221,10 @@ mod tests {
 		let hits = similar(&frost.examples, "it crashes when sodium extra loads");
 		assert_eq!(hits[0].replies, ["the crash is from sodium extra"]);
 		assert!(similar(&frost.examples, "the and").is_empty());
+		assert_eq!(
+			similar(&frost.examples[..1], "vulkan sodium extra").len(),
+			1
+		);
 		std::fs::remove_dir_all(dir).unwrap();
 	}
 }

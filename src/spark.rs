@@ -1227,7 +1227,7 @@ fn report(id: &str, data: &[u8]) -> Result<String, String> {
 	let thread = Thread::build(&threads[focus], &sources)?;
 	let name = &names[focus];
 	let client = CLIENT_THREADS.contains(&name.as_str());
-	if client {
+	if client && !allocation {
 		location(&mut out, &thread);
 	}
 	let _ = writeln!(

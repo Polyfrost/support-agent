@@ -440,6 +440,7 @@ impl Turn<'_> {
 			|| is_set(ticket, "solve_check")
 			|| is_set(ticket, "info_gathering_since")
 			|| is_set(ticket, "audit_finding")
+			|| is_set(ticket, "wake")
 			|| !items(ticket, "whispers").is_empty()
 			|| items(ticket, "messages")
 				.iter()
