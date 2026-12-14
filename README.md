@@ -112,7 +112,7 @@ The dataset has one ticket per line:
 
 ## Spark profiles
 
-`read_spark` downloads a spark profile from bytebin (at most 30 MB) and decodes it in process. It returns the platform, mods, system and JVM memory/GC flags, the render or server thread's cost per mod, top self and total frames, render passes, mixin hooks, whether the capture was taken in the menu or lobby instead of a world, and known problems: fast-path hooks that only ran the original method (often an optimisation turned off by another mod) and GL calls that carry a stall. It follows the spark-analyzer skill's script; `src/spark.rs` has a test against a real profile in `tests/fixtures`.
+`read_spark` downloads a spark profile from bytebin (at most 8 MB, also once unzipped) and decodes it in process. It returns the platform, mods, system and JVM memory/GC flags, the render or server thread's cost per mod, top self and total frames, render passes, mixin hooks, whether the capture was taken in the menu or lobby instead of a world, and known problems: fast-path hooks that only ran the original method (often an optimisation turned off by another mod) and GL calls that carry a stall. It follows the spark-analyzer skill's script; `src/spark.rs` has a test against a real profile in `tests/fixtures`.
 
 ## Sentry
 

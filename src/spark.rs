@@ -15,10 +15,13 @@ use crate::mods::{USER_AGENT, read_capped};
 
 const BYTEBIN: &str = "https://bytebin.lucko.me/";
 const SAMPLER_TYPE: &str = "application/x-spark-sampler";
-const MAX_BYTES: usize = 30 * 1024 * 1024;
+const MAX_BYTES: usize = 8 * 1024 * 1024;
+const MAX_FIELDS: usize = 1_000_000;
+const MAX_NODES: usize = 500_000;
 const MAX_AUDITED_HOOKS: usize = 64;
 const DOWNLOAD_LIMIT: Duration = Duration::from_secs(45);
 const BAD: &str = "the profile isn't a valid spark sampler file";
+const TOO_BIG: &str = "The profile is too big to read.";
 const GL_NATIVE: &str = "gl-native";
 const NON_MOD: [&str; 3] = [GL_NATIVE, "jvm", "unknown"];
 const ENGINE_PREFIXES: [&str; 6] = [
@@ -138,6 +141,9 @@ impl<'a> Msg<'a> {
 		let mut fields = Vec::new();
 		let mut at = 0;
 		while at < data.len() {
+			if fields.len() == MAX_FIELDS {
+				return Err(TOO_BIG.to_owned());
+			}
 			let tag = varint(data, &mut at)?;
 			let wire = match tag & 7 {
 				0 => Wire::Int(varint(data, &mut at)?),
@@ -354,6 +360,9 @@ fn ranked(map: HashMap<String, f64>) -> Vec<(String, f64)> {
 
 impl Thread {
 	fn build(node: &Msg, sources: &Sources) -> Result<Self, String> {
+		if node.bytes(3).nth(MAX_NODES).is_some() {
+			return Err(TOO_BIG.to_owned());
+		}
 		let nodes = node
 			.bytes(3)
 			.map(Msg::parse)
@@ -922,12 +931,17 @@ fn is_library(name: &str, authored: bool) -> bool {
 		|| matches!(name, "java" | "minecraft" | "fabricloader" | "mixinextras")
 }
 
-/// `-X` size flags and `-XX` flags whose name and value are plain words or
-/// numbers: the rest of the JVM line carries paths, and values such as
-/// `-XX:OnError=` can carry commands or emails.
+/// `-X` size flags, `-XX` switches and `-XX` flags with a number or size
+/// value: the rest of the JVM line carries paths, and word values such as
+/// `-XX:OnError=` can carry commands or file names.
 fn jvm_flags(args: &str) -> String {
 	let plain = |text: &str| {
 		!text.is_empty() && text.chars().all(|c| c.is_ascii_alphanumeric() || c == '.')
+	};
+	let number = |text: &str| {
+		let digits = text.strip_suffix(['k', 'K', 'm', 'M', 'g', 'G']).unwrap_or(text);
+		digits.starts_with(|c: char| c.is_ascii_digit())
+			&& digits.chars().all(|c| c.is_ascii_digit() || c == '.')
 	};
 	args.split_whitespace()
 		.filter(|flag| {
@@ -937,13 +951,13 @@ fn jvm_flags(args: &str) -> String {
 				.or_else(|| flag.strip_prefix("-Xmn"))
 				.or_else(|| flag.strip_prefix("-Xss"))
 			{
-				return plain(size);
+				return number(size);
 			}
 			let Some(option) = flag.strip_prefix("-XX:") else {
 				return false;
 			};
 			match option.split_once('=') {
-				Some((name, value)) => plain(name) && plain(value),
+				Some((name, value)) => plain(name) && number(value),
 				None => plain(option.trim_start_matches(['+', '-']))
 			}
 		})
@@ -1438,7 +1452,7 @@ fn decode(id: &str, data: Vec<u8>) -> Result<String, String> {
 			.read_to_end(&mut out)
 			.map_err(|_| BAD)?;
 		if out.len() > MAX_BYTES {
-			return Err("The profile is too big to read.".to_owned());
+			return Err(TOO_BIG.to_owned());
 		}
 		out
 	} else {
@@ -1453,7 +1467,10 @@ fn decode(id: &str, data: Vec<u8>) -> Result<String, String> {
 
 #[cfg(test)]
 mod tests {
-	use super::{MAX_AUDITED_HOOKS, Thread, decode, integrated_gpu, is_library, jvm_flags, profile_id};
+	use super::{
+		MAX_AUDITED_HOOKS, MAX_FIELDS, MAX_NODES, Msg, TOO_BIG, Thread, decode, integrated_gpu,
+		is_library, jvm_flags, profile_id
+	};
 
 	#[test]
 	fn links_are_checked() {
@@ -1494,6 +1511,17 @@ mod tests {
 				 -XX:HeapDumpPath=/home/bob -Dfoo=bar"
 			),
 			"-Xmx4G -Xss2m -XX:+UseG1GC -XX:MaxGCPauseMillis=50"
+		);
+	}
+
+	#[test]
+	fn jvm_flags_drop_word_values() {
+		assert_eq!(
+			jvm_flags(
+				"-XX:OnError=kill -XX:HeapDumpPath=dump.hprof -XX:ErrorFile=crash \
+				 -XX:MaxRAMPercentage=75.0 -XX:G1HeapRegionSize=32M -Xmxlots"
+			),
+			"-XX:MaxRAMPercentage=75.0 -XX:G1HeapRegionSize=32M"
 		);
 	}
 
@@ -1543,6 +1571,22 @@ mod tests {
 	}
 
 	/// Figures from `spark_analyze.py` on the same profile.
+	#[test]
+	fn oversized_profiles_are_refused() {
+		let fields = [0x08, 0x00].repeat(MAX_FIELDS + 1);
+		assert_eq!(Msg::parse(&fields).err().as_deref(), Some(TOO_BIG));
+		let thread = [0x1a, 0x00].repeat(MAX_NODES + 1);
+		let mut data = vec![0x0a, 0x00, 0x12];
+		let mut len = thread.len();
+		while len >= 0x80 {
+			data.push(u8::try_from(len & 0x7f).unwrap() | 0x80);
+			len >>= 7;
+		}
+		data.push(u8::try_from(len).unwrap());
+		data.extend(thread);
+		assert_eq!(decode("big", data).err().as_deref(), Some(TOO_BIG));
+	}
+
 	#[test]
 	fn fixture_matches_the_reference_script() {
 		let data = include_bytes!("../tests/fixtures/sampleProf.bin").to_vec();
