@@ -864,9 +864,12 @@ fn integrated_gpu(cpu: &str) -> bool {
 		})
 }
 
-fn is_library(name: &str) -> bool {
+/// Loom names a nested plain jar `group_artifact`, with no author. Real mods
+/// such as `entity_model_features` share that shape but carry an author.
+fn is_library(name: &str, authored: bool) -> bool {
 	let parts: Vec<&str> = name.split('_').collect();
-	let snake = parts.len() >= 3
+	let snake = !authored
+		&& parts.len() >= 3
 		&& parts[..2].iter().all(|part| {
 			!part.is_empty()
 				&& part
@@ -1161,10 +1164,14 @@ fn report(id: &str, data: &[u8]) -> Result<String, String> {
 	let _ = writeln!(out, "capture: {}", capture.join(", "));
 	system_lines(&mut out, &meta);
 
-	let mut mods: Vec<(String, String)> = meta
+	let mut mods: Vec<(String, String, bool)> = meta
 		.map(13)
 		.into_iter()
-		.map(|(name, entry)| (name, entry.msg(2).text(2).unwrap_or_default()))
+		.map(|(name, entry)| {
+			let info = entry.msg(2);
+			let authored = info.text(3).is_some_and(|author| !author.is_empty());
+			(name, info.text(2).unwrap_or_default(), authored)
+		})
 		.collect();
 	if mods.is_empty() {
 		let seen: HashSet<&String> = sources
@@ -1175,14 +1182,14 @@ fn report(id: &str, data: &[u8]) -> Result<String, String> {
 			.collect();
 		mods = seen
 			.into_iter()
-			.map(|name| (name.clone(), String::new()))
+			.map(|name| (name.clone(), String::new(), true))
 			.collect();
 	}
 	mods.sort();
 	let listed: Vec<String> = mods
 		.iter()
-		.filter(|(name, _)| !is_library(name))
-		.map(|(name, version)| {
+		.filter(|(name, _, authored)| !is_library(name, *authored))
+		.map(|(name, version, _)| {
 			format!("{name} {}", version.chars().take(24).collect::<String>())
 				.trim_end()
 				.to_owned()
@@ -1414,9 +1421,10 @@ mod tests {
 		assert!(integrated_gpu("Intel(R) Core(TM) i7-1065G7 CPU @ 1.30GHz"));
 		assert!(integrated_gpu("Apple M2 Pro"));
 		assert!(!integrated_gpu("AMD Ryzen 7 5800X3D 8-Core Processor"));
-		assert!(is_library("org_jetbrains_kotlin_kotlin-stdlib"));
-		assert!(is_library("fabric-api-base-v1"));
-		assert!(!is_library("sodium"));
+		assert!(is_library("org_jetbrains_kotlin_kotlin-stdlib", false));
+		assert!(!is_library("entity_model_features", true));
+		assert!(is_library("fabric-api-base-v1", true));
+		assert!(!is_library("sodium", false));
 	}
 
 	/// Figures from `spark_analyze.py` on the same profile.
@@ -1435,6 +1443,7 @@ mod tests {
 			"hint: mobile-class CPU",
 			"G1 Old Generation ran 4x since JVM start (avg 285 ms)",
 			"mods: 435 loaded",
+			"entity_model_features 3.3.12",
 			"where: in a world",
 			"Render thread: 19.9s sampled",
 			" 48.59%  gl-native",
