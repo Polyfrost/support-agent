@@ -565,7 +565,7 @@ impl Turn<'_> {
 			"resolution": resolution
 		});
 		let detail =
-			render::unwrap(&render::text(actions, "resolution_detail")).to_owned();
+			render::unescape(render::unwrap(&render::text(actions, "resolution_detail")));
 		if !detail.is_empty() {
 			update["resolution_detail"] = json!(detail);
 		}
@@ -582,7 +582,12 @@ impl Turn<'_> {
 		}
 	}
 
-	async fn slices(&self, attachment_id: &str) -> Result<Option<String>, TurnError> {
+	/// The log slices in full for the digest, and a raw copy for the model with
+	/// the head and tail cut down so the grep matches between them fit.
+	async fn slices(
+		&self,
+		attachment_id: &str
+	) -> Result<Option<(String, String)>, TurnError> {
 		let fetch = |range: Value| {
 			let mut arguments = json!({ "id": attachment_id, "turn_id": self.turn_id });
 			if let (Some(arguments), Value::Object(range)) =
@@ -609,8 +614,9 @@ impl Turn<'_> {
 		);
 		let total = head.get("total_lines").and_then(Value::as_u64);
 		if total.is_some_and(|total| total <= HEAD_LINES) {
-			return Ok(Some(text));
+			return Ok(Some((text.clone(), text)));
 		}
+		let head_end = text.len();
 		let tail_from =
 			total.map(|total| total.saturating_sub(TAIL_LINES - 1).max(HEAD_LINES + 1));
 		// The tail is fetched first so noisy greps can't spend the log budget
@@ -655,8 +661,14 @@ impl Turn<'_> {
 				}
 			}
 		}
+		let raw = format!(
+			"{}{}{}",
+			trim_middle(&text[..head_end], RAW_CHARS / 4),
+			&text[head_end..],
+			trim_middle(&tail, RAW_CHARS / 4)
+		);
 		text.push_str(&tail);
-		Ok(Some(text))
+		Ok(Some((text, raw)))
 	}
 
 	async fn digest_logs(&mut self, ticket: &Value) -> Result<Vec<Digest>, TurnError> {
@@ -686,7 +698,7 @@ impl Turn<'_> {
 			&& self.agent.backend.has_tool(ATTACHMENT_TEXT).await
 		{
 			for id in fresh {
-				let Some(slices) = self.slices(&id).await? else {
+				let Some((slices, raw)) = self.slices(&id).await? else {
 					continue;
 				};
 				let mut parts = Vec::new();
@@ -728,7 +740,7 @@ impl Turn<'_> {
 							}
 							digests.insert(
 								id.clone(),
-								(text, trim_middle(&slices, RAW_CHARS), Instant::now())
+								(text, trim_middle(&raw, RAW_CHARS), Instant::now())
 							);
 						}
 					}

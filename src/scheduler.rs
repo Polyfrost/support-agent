@@ -132,7 +132,9 @@ impl Scheduler {
 					slot.retried = false;
 				}
 			}
-			if slot.due.is_some() {
+			// A ticket scheduled during the turn has a new event, and its own
+			// reason; only a retry keeps this turn's reason.
+			if slot.due.is_some() && !slot.recheck {
 				slot.wake = slot.wake.take().or(wake);
 			}
 			if slot.due.is_none() && !slot.retried {
@@ -224,5 +226,17 @@ mod tests {
 		assert_eq!(scheduler.take_due(retry, 1)[0].2.as_deref(), Some("audit"));
 		scheduler.finish(ticket, Disposition::Done, None);
 		assert!(scheduler.next_due().is_none());
+	}
+
+	#[test]
+	fn follow_up_drops_the_finished_wake_reason() {
+		let scheduler = Scheduler::new(None);
+		let ticket = Uuid::now_v7();
+		let now = Instant::now();
+		scheduler.schedule(ticket, now, Some("audit".to_owned()));
+		scheduler.take_due(now, 1);
+		scheduler.schedule(ticket, now, None);
+		scheduler.finish(ticket, Disposition::Done, Some("audit".to_owned()));
+		assert_eq!(scheduler.take_due(now, 1), vec![(ticket, true, None)]);
 	}
 }

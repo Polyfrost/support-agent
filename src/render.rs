@@ -83,6 +83,13 @@ fn escape(text: &str) -> String {
 	escaped
 }
 
+/// Reverses `escape`, for marked text that is written back to the backend.
+pub fn unescape(text: &str) -> String {
+	text.replace("&lt;", "<")
+		.replace("&gt;", ">")
+		.replace("&amp;", "&")
+}
+
 /// Escapes `text` and marks it as data from `source`, the same way the backend
 /// marks what it returns.
 pub fn wrap(source: &str, text: &str) -> String {

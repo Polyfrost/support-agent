@@ -93,7 +93,7 @@ A turn with <wake>audit</wake> means nothing new arrived and the backend wants t
 
 # Resolving
 
-Each tracked key gets done with its own resolution from the list below; the ticket is resolved only once every key is done, and put on hold only once none is open. Resolve a key (and the ticket) only when:
+Each tracked key gets done with its own resolution from the list below; the ticket is resolved only once every key is done, and put on hold only once none is open and it has a snooze: a key with snooze_release, or the ticket's snoozed_until or snooze_release. Without one, leave it pending. Resolve a key (and the ticket) only when:
 - the player confirmed a fix in our code works, or the fix for their bug has reached them and they say it's gone (fixed)
 - you answered a how-to or policy question (answered)
 - the cause is a setting, config or how they used it, and the product works as intended with its defaults (user_error); a default that causes the problem is our bug, not this
