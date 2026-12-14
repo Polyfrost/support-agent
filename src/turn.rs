@@ -459,6 +459,15 @@ impl Turn<'_> {
 		let entries: Vec<&Value> = list(&macros, "items")
 			.iter()
 			.filter(|entry| entry.get("stale").and_then(Value::as_bool) != Some(true))
+			.filter(|entry| {
+				// Macro tags and file requests are only applied by Sonnet.
+				["tags", "requests"].iter().all(|key| {
+					entry
+						.pointer(&format!("/actions/{key}"))
+						.and_then(Value::as_array)
+						.is_none_or(Vec::is_empty)
+				})
+			})
 			.collect();
 		if entries.is_empty() {
 			return Ok(None);

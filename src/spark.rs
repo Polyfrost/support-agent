@@ -8,6 +8,7 @@ use std::{
 
 use flate2::read::GzDecoder;
 use reqwest::{Client, StatusCode, header};
+use tokio::task::spawn_blocking;
 
 use crate::mods::{USER_AGENT, read_capped};
 
@@ -1138,7 +1139,8 @@ fn report(id: &str, data: &[u8]) -> Result<String, String> {
 			"java"
 		}
 	));
-	if meta.int(15) == Some(1) {
+	let allocation = meta.int(15) == Some(1);
+	if allocation {
 		capture.push(
 			"ALLOCATION profile: every % below is bytes allocated, not time".to_owned()
 		);
@@ -1246,6 +1248,10 @@ fn report(id: &str, data: &[u8]) -> Result<String, String> {
 		&thread,
 		&thread.top_total()
 	);
+	// The bottleneck, GPU-stall and pass-through checks read time, not bytes.
+	if allocation {
+		return Ok(out);
+	}
 	if client {
 		client_sections(&mut out, &thread);
 	}
@@ -1353,7 +1359,10 @@ pub async fn read(http: &Client, url: &str) -> Result<String, String> {
 		));
 	}
 	let data = read_capped(response, MAX_BYTES).await?;
-	decode(id, data)
+	let id = id.to_owned();
+	spawn_blocking(move || decode(&id, data))
+		.await
+		.map_err(|_| BAD.to_owned())?
 }
 
 fn decode(id: &str, data: Vec<u8>) -> Result<String, String> {

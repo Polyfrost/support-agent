@@ -263,17 +263,7 @@ impl Repos {
 		path: Option<&str>
 	) -> Result<String, String> {
 		let (dir, _held) = self.checkout(repo).await?;
-		let mut args = vec![
-			"grep",
-			"-n",
-			"-I",
-			"-i",
-			"-F",
-			"--max-count",
-			"20",
-			"-e",
-			query,
-		];
+		let mut args = vec!["grep", "-n", "-I", "-i", "-F", "-e", query];
 		if let Some(path) = path.filter(|path| !path.is_empty()) {
 			args.extend(["--", path]);
 		}
