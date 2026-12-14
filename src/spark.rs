@@ -1142,11 +1142,19 @@ fn report(id: &str, data: &[u8]) -> Result<String, String> {
 			"java"
 		}
 	));
-	let allocation = meta.int(15) == Some(1);
-	if allocation {
-		capture.push(
+	// Sampler mode 1 is allocation, 2 is lock contention: neither measures CPU
+	// time.
+	let mode = meta.int(15).unwrap_or(0);
+	let not_cpu = mode != 0;
+	match mode {
+		0 => {}
+		1 => capture.push(
 			"ALLOCATION profile: every % below is bytes allocated, not time".to_owned()
-		);
+		),
+		_ => capture.push(
+			"LOCK profile: every % below is time waiting on locks, not CPU time"
+				.to_owned()
+		)
 	}
 	if let Some(tps) = stats.msg(4).double(1) {
 		capture.push(format!("tps {tps:.1}"));
@@ -1234,7 +1242,7 @@ fn report(id: &str, data: &[u8]) -> Result<String, String> {
 	let thread = Thread::build(&threads[focus], &sources)?;
 	let name = &names[focus];
 	let client = CLIENT_THREADS.contains(&name.as_str());
-	if client && !allocation {
+	if client && !not_cpu {
 		location(&mut out, &thread);
 	}
 	let _ = writeln!(
@@ -1255,8 +1263,8 @@ fn report(id: &str, data: &[u8]) -> Result<String, String> {
 		&thread,
 		&thread.top_total()
 	);
-	// The bottleneck, GPU-stall and pass-through checks read time, not bytes.
-	if allocation {
+	// The bottleneck, GPU-stall and pass-through checks read CPU time.
+	if not_cpu {
 		return Ok(out);
 	}
 	if client {
