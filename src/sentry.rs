@@ -16,7 +16,7 @@ const FRAMES: usize = 25;
 const EXCEPTIONS: usize = 3;
 const TAGS: usize = 25;
 const VALUE_CHARS: usize = 300;
-const SAFE_TAGS: [&str; 12] = [
+const SAFE_TAGS: [&str; 20] = [
 	"release",
 	"dist",
 	"environment",
@@ -25,46 +25,18 @@ const SAFE_TAGS: [&str; 12] = [
 	"mechanism",
 	"os",
 	"os.name",
+	"os.version",
 	"runtime",
 	"runtime.name",
 	"device",
-	"device.family"
-];
-const PRIVATE_PARTS: [&str; 16] = [
-	"user",
-	"username",
-	"ip",
-	"email",
-	"name",
-	"host",
-	"hostname",
-	"server",
-	"url",
-	"token",
-	"session",
-	"account",
-	"uuid",
-	"path",
-	"dir",
-	"transaction"
-];
-const USEFUL_PARTS: [&str; 16] = [
-	"minecraft",
-	"mc",
-	"loader",
-	"gpu",
-	"renderer",
-	"java",
-	"jvm",
-	"mod",
-	"mods",
-	"version",
-	"os",
-	"launcher",
+	"device.family",
 	"arch",
-	"cpu",
-	"platform",
-	"opengl"
+	"loader",
+	"mc.version",
+	"minecraft.version",
+	"java.version",
+	"gpu",
+	"renderer"
 ];
 
 #[derive(Debug)]
@@ -75,8 +47,9 @@ pub struct SentryConfig {
 }
 
 /// Read-only Sentry lookups. Only crash facts go to the model: no user, IP,
-/// request, breadcrumbs or extra data, and paths and emails in messages are
-/// masked.
+/// request, breadcrumbs, extra data, titles or exception messages, since
+/// free-form text can name other players. Paths and emails left in the rest
+/// are masked.
 pub struct Sentry {
 	http: Client,
 	config: Option<SentryConfig>,
@@ -155,6 +128,15 @@ fn text<'a>(value: &'a Value, pointer: &str) -> &'a str {
 		.unwrap_or_default()
 }
 
+fn kind(issue: &Value) -> String {
+	let kind = text(issue, "/metadata/type");
+	if kind.is_empty() {
+		"(no exception; message hidden)".to_owned()
+	} else {
+		short(kind)
+	}
+}
+
 fn number(value: &Value, key: &str) -> String {
 	match value.get(key) {
 		Some(Value::String(text)) => text.clone(),
@@ -178,13 +160,7 @@ fn release(issue: &Value, key: &str) -> String {
 }
 
 fn tag_allowed(key: &str) -> bool {
-	let key = key.to_lowercase();
-	if SAFE_TAGS.contains(&key.as_str()) {
-		return true;
-	}
-	let parts: Vec<&str> = key.split(['.', '_', '-', ':']).collect();
-	!parts.iter().any(|part| PRIVATE_PARTS.contains(part))
-		&& parts.iter().any(|part| USEFUL_PARTS.contains(part))
+	SAFE_TAGS.contains(&key.to_lowercase().as_str())
 }
 
 fn valid_id(id: &str) -> bool {
@@ -251,18 +227,14 @@ fn event_lines(event: &Value) -> Vec<String> {
 	// Sentry lists the root cause first; the thrown exception reads better on top.
 	for (at, exception) in exceptions.iter().rev().take(EXCEPTIONS).enumerate() {
 		out.push(format!(
-			"{}{}: {}",
+			"{}{}",
 			if at == 0 { "exception " } else { "caused by " },
-			short(text(exception, "/type")),
-			short(text(exception, "/value"))
+			short(text(exception, "/type"))
 		));
 		out.extend(frames(exception));
 	}
 	if exceptions.is_empty() {
-		out.push(format!(
-			"no exception recorded; title: {}",
-			short(text(event, "/title"))
-		));
+		out.push("no exception recorded".to_owned());
 	}
 	let tags: Vec<String> = event
 		.get("tags")
@@ -408,7 +380,7 @@ impl Sentry {
 					 first {} | last {} | latest release {last}",
 					text(issue, "/shortId"),
 					text(issue, "/id"),
-					short(text(issue, "/title")),
+					kind(issue),
 					short(text(issue, "/culprit")),
 					text(issue, "/project/slug"),
 					number(issue, "count"),
@@ -451,7 +423,7 @@ impl Sentry {
 			format!(
 				"{} (id {id}) {}",
 				text(&issue, "/shortId"),
-				short(text(&issue, "/title"))
+				kind(&issue)
 			),
 			format!(
 				"project {}, status {}, {} events, {} users, first seen {} in {}, last \
@@ -507,6 +479,8 @@ mod tests {
 		assert!(!tag_allowed("server_name"));
 		assert!(!tag_allowed("user.ip"));
 		assert!(!tag_allowed("url"));
+		assert!(!tag_allowed("minecraft.player"));
+		assert!(!tag_allowed("mc_username"));
 	}
 
 	#[test]
@@ -524,7 +498,7 @@ mod tests {
 				{"type": "breadcrumbs", "data": {"values": [{"message": "joined steve's server"}]}},
 				{"type": "exception", "data": {"values": [
 					{"type": "java.lang.IllegalStateException", "value": "cause", "stacktrace": {"frames": []}},
-					{"type": "java.lang.RuntimeException", "value": "boom", "stacktrace": {"frames": [
+					{"type": "java.lang.RuntimeException", "value": "Player Alice crashed", "stacktrace": {"frames": [
 						{"module": "net.minecraft.Main", "function": "main", "filename": "Main.java", "lineNo": 1, "inApp": false},
 						{"module": "org.polyfrost.Foo", "function": "bar", "filename": "Foo.java", "lineNo": 42, "inApp": true}
 					]}}
@@ -533,13 +507,14 @@ mod tests {
 		});
 		let text = event_lines(&event).join("\n");
 		assert!(text.contains(
-			"exception java.lang.RuntimeException: boom\n  at org.polyfrost.Foo.bar \
-			 (Foo.java:42)"
+			"exception java.lang.RuntimeException\n  at org.polyfrost.Foo.bar (Foo.java:42)"
 		));
-		assert!(text.contains("caused by java.lang.IllegalStateException: cause"));
+		assert!(text.contains("caused by java.lang.IllegalStateException\n"));
 		assert!(text.contains("tags: release=oneconfig@1.2.0, loader=fabric"));
 		assert!(
 			!text.contains("steve")
+				&& !text.contains("Alice")
+				&& !text.contains("cause\n")
 				&& !text.contains("203.0.113")
 				&& !text.contains("Main.java")
 		);

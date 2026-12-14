@@ -59,9 +59,7 @@ impl Scheduler {
 			let slot = slots.entry(ticket_id).or_default();
 			slot.due = Some(slot.due.map_or(due, |current| current.min(due)));
 			slot.recheck |= slot.running;
-			if wake.is_some() {
-				slot.wake = wake;
-			}
+			add_wake(&mut slot.wake, wake);
 		}
 		self.wake.notify_one();
 		true
@@ -98,7 +96,7 @@ impl Scheduler {
 		if let Ok(mut slots) = self.slots.lock() {
 			let slot = slots.entry(ticket_id).or_default();
 			slot.running = false;
-			slot.wake = slot.wake.take().or(wake);
+			add_wake(&mut slot.wake, wake);
 			slot.due = Some(slot.due.map_or(due, |current| current.min(due)));
 			slot.recheck |= recheck;
 		}
@@ -137,16 +135,30 @@ impl Scheduler {
 					false
 				}
 			};
-			// A retry hasn't handled this turn's reason yet, so it keeps it unless
-			// a newer event brought its own. A finished turn's reason is spent.
+			// A retry hasn't handled this turn's reasons yet, so it keeps them
+			// alongside any a newer event brought. A finished turn's are spent.
 			if retry {
-				slot.wake = slot.wake.take().or(wake);
+				add_wake(&mut slot.wake, wake);
 			}
 			if slot.due.is_none() && !slot.retried {
 				slots.remove(&ticket_id);
 			}
 		}
 		self.wake.notify_one();
+	}
+}
+
+fn add_wake(slot: &mut Option<String>, wake: Option<String>) {
+	let Some(wake) = wake else { return };
+	let Some(current) = slot else {
+		*slot = Some(wake);
+		return;
+	};
+	for reason in wake.split(", ") {
+		if !current.split(", ").any(|known| known == reason) {
+			current.push_str(", ");
+			current.push_str(reason);
+		}
 	}
 }
 
@@ -245,6 +257,24 @@ mod tests {
 		assert_eq!(
 			scheduler.take_due(now, 1),
 			vec![(ticket, true, Some("audit".to_owned()))]
+		);
+	}
+
+	#[test]
+	fn coalesced_wake_reasons_are_all_kept() {
+		let scheduler = Scheduler::new(None);
+		let ticket = Uuid::now_v7();
+		let now = Instant::now();
+		scheduler.schedule(ticket, now, Some("tracked_open".to_owned()));
+		scheduler.schedule(ticket, now, Some("audit".to_owned()));
+		scheduler.schedule(ticket, now, Some("audit".to_owned()));
+		let taken = scheduler.take_due(now, 1);
+		assert_eq!(taken[0].2.as_deref(), Some("tracked_open, audit"));
+		scheduler.schedule(ticket, now, Some("snooze_end".to_owned()));
+		scheduler.finish(ticket, Disposition::Failed, taken[0].2.clone());
+		assert_eq!(
+			scheduler.take_due(now, 1)[0].2.as_deref(),
+			Some("snooze_end, tracked_open, audit")
 		);
 	}
 
