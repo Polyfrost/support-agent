@@ -16,8 +16,14 @@ use crate::{
 	tools
 };
 
-pub const PROMPT_VERSION: &str = "agent-v2-2026-12-08";
+pub const PROMPT_VERSION: &str = "agent-v3-2026-12-11";
+const PREVIOUS_PROMPT_VERSION: &str = "agent-v2-2026-12-08";
 const SYSTEM: &str = include_str!("prompts/system.txt");
+const PREVIOUS_SYSTEM: &str = include_str!("prompts/system-previous.txt");
+const PROMPTS: [(&str, &str); 2] = [
+	(PROMPT_VERSION, SYSTEM),
+	(PREVIOUS_PROMPT_VERSION, PREVIOUS_SYSTEM)
+];
 const PERSONA: &str = include_str!("prompts/persona.txt");
 pub const CLASSIFY: &str = include_str!("prompts/classify.txt");
 pub const DIGEST: &str = include_str!("prompts/digest.txt");
@@ -76,6 +82,45 @@ fn index(articles: Option<&Value>, macros: Option<&Value>) -> String {
 	sections.join("\n\n")
 }
 
+pub fn prompt_version(requested: Option<&str>) -> Result<&'static str, &str> {
+	let Some(requested) = requested.map(str::trim).filter(|text| !text.is_empty())
+	else {
+		return Ok(PREVIOUS_PROMPT_VERSION);
+	};
+	PROMPTS
+		.iter()
+		.find(|(version, _)| *version == requested)
+		.map(|(version, _)| *version)
+		.ok_or(requested)
+}
+
+pub fn prompt_versions() -> Vec<&'static str> {
+	PROMPTS.iter().map(|(version, _)| *version).collect()
+}
+
+fn system_text(version: &str) -> &'static str {
+	PROMPTS
+		.iter()
+		.find(|(known, _)| *known == version)
+		.map_or(SYSTEM, |(_, text)| text)
+		.trim_end()
+}
+
+fn duration_words(secs: u64) -> String {
+	let (count, unit) = match secs {
+		0 => (0, "second"),
+		_ if secs.is_multiple_of(86_400) => (secs / 86_400, "day"),
+		_ if secs.is_multiple_of(3_600) => (secs / 3_600, "hour"),
+		_ if secs.is_multiple_of(60) => (secs / 60, "minute"),
+		_ => (secs, "second")
+	};
+	if count == 1 {
+		format!("1 {unit}")
+	} else {
+		format!("{count} {unit}s")
+	}
+}
+
 pub struct Agent {
 	pub config: Config,
 	pub backend: Backend,
@@ -83,7 +128,6 @@ pub struct Agent {
 	pub keepalive: KeepAlive,
 	pub digests: Mutex<HashMap<String, String>>,
 	pub run_id: Uuid,
-	system: String,
 	library: RwLock<String>,
 	tools: Value
 }
@@ -95,9 +139,6 @@ impl Agent {
 		anthropic: Anthropic,
 		run_id: Uuid
 	) -> Self {
-		let system = SYSTEM
-			.trim_end()
-			.replace("{{link_approval_timeout}}", &config.link_approval_timeout);
 		Self {
 			config,
 			backend,
@@ -105,7 +146,6 @@ impl Agent {
 			keepalive: KeepAlive::default(),
 			digests: Mutex::new(HashMap::new()),
 			run_id,
-			system,
 			library: RwLock::default(),
 			tools: tools::definitions()
 		}
@@ -113,7 +153,15 @@ impl Agent {
 
 	pub fn tools(&self) -> &Value { &self.tools }
 
-	pub fn system_blocks(&self, persona: Option<&str>) -> Value {
+	pub fn system_blocks(
+		&self,
+		prompt_version: &str,
+		persona: Option<&str>,
+		link_approval_timeout_secs: Option<u64>
+	) -> Value {
+		let timeout = link_approval_timeout_secs
+			.map_or_else(|| self.config.link_approval_timeout.clone(), duration_words);
+		let system = system_text(prompt_version).replace("{{link_approval_timeout}}", &timeout);
 		let name = persona
 			.map(str::trim)
 			.filter(|name| !name.is_empty())
@@ -129,9 +177,9 @@ impl Agent {
 			.map(|library| library.clone())
 			.unwrap_or_default();
 		let stable = if library.is_empty() {
-			self.system.clone()
+			system
 		} else {
-			format!("{}\n\n{library}", self.system)
+			format!("{system}\n\n{library}")
 		};
 		json!([
 			{ "type": "text", "text": stable, "cache_control": { "type": "ephemeral" } },

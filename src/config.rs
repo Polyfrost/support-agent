@@ -57,7 +57,7 @@ fn required(name: &'static str) -> Result<String, ConfigError> {
 	}
 }
 
-fn optional(name: &str) -> Option<String> {
+pub fn optional(name: &str) -> Option<String> {
 	env::var(name)
 		.ok()
 		.map(|value| value.trim().to_owned())
@@ -83,12 +83,25 @@ fn tickets() -> Result<Option<HashSet<Uuid>>, ConfigError> {
 		.map(Some)
 }
 
-fn number(name: &'static str, default: u64) -> Result<u64, ConfigError> {
+pub fn number(name: &'static str, default: u64) -> Result<u64, ConfigError> {
 	match optional(name) {
 		Some(value) => value.parse().map_err(|_| {
 			ConfigError::Invalid(name, "expected a whole number".to_owned())
 		}),
 		None => Ok(default)
+	}
+}
+
+pub fn opus_effort() -> Result<String, ConfigError> {
+	let effort =
+		optional("SUPPORT_AGENT_OPUS_EFFORT").unwrap_or_else(|| "high".to_owned());
+	if EFFORTS.contains(&effort.as_str()) {
+		Ok(effort)
+	} else {
+		Err(ConfigError::Invalid(
+			"SUPPORT_AGENT_OPUS_EFFORT",
+			format!("expected one of {}", EFFORTS.join(", "))
+		))
 	}
 }
 
@@ -129,7 +142,7 @@ fn parse_keys(raw: &str) -> Result<HashMap<String, Secret>, ConfigError> {
 	Ok(keys)
 }
 
-fn load_personas() -> Result<HashMap<String, String>, ConfigError> {
+pub fn load_personas() -> Result<HashMap<String, String>, ConfigError> {
 	let Some(path) = optional("SUPPORT_AGENT_PERSONAS") else {
 		return Ok(HashMap::new());
 	};
@@ -155,14 +168,7 @@ impl Config {
 		let concurrency = usize::try_from(number("SUPPORT_AGENT_CONCURRENCY", 4)?)
 			.unwrap_or(4)
 			.max(1);
-		let opus_effort =
-			optional("SUPPORT_AGENT_OPUS_EFFORT").unwrap_or_else(|| "high".to_owned());
-		if !EFFORTS.contains(&opus_effort.as_str()) {
-			return Err(ConfigError::Invalid(
-				"SUPPORT_AGENT_OPUS_EFFORT",
-				format!("expected one of {}", EFFORTS.join(", "))
-			));
-		}
+		let opus_effort = opus_effort()?;
 		let keepalive = match optional("SUPPORT_AGENT_KEEPALIVE").as_deref() {
 			None | Some("on") => true,
 			Some("off") => false,

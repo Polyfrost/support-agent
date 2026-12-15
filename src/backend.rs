@@ -1,6 +1,6 @@
 use std::{
 	collections::{HashMap, HashSet},
-	sync::Mutex as StdMutex,
+	sync::{Arc, Mutex as StdMutex},
 	time::Duration
 };
 
@@ -79,12 +79,19 @@ struct Session {
 	tools: HashSet<String>
 }
 
+pub trait Stub: Send + Sync {
+	fn tools(&self) -> &HashSet<String>;
+
+	fn call(&self, name: &str, arguments: Value) -> Result<Value, CallFailure>;
+}
+
 pub struct Backend {
 	url: String,
 	http: Client,
 	headers: HashMap<HeaderName, HeaderValue>,
 	session: Mutex<Option<Session>>,
-	missing: StdMutex<HashSet<String>>
+	missing: StdMutex<HashSet<String>>,
+	stub: Option<Arc<dyn Stub>>
 }
 
 fn header_value(value: &str) -> Result<HeaderValue, String> {
@@ -139,8 +146,20 @@ impl Backend {
 			http,
 			headers,
 			session: Mutex::new(None),
-			missing: StdMutex::new(HashSet::new())
+			missing: StdMutex::new(HashSet::new()),
+			stub: None
 		})
+	}
+
+	pub fn stubbed(http: Client, stub: Arc<dyn Stub>) -> Self {
+		Self {
+			url: String::new(),
+			http,
+			headers: HashMap::new(),
+			session: Mutex::new(None),
+			missing: StdMutex::new(HashSet::new()),
+			stub: Some(stub)
+		}
 	}
 
 	async fn connect(&self) -> Result<Session, String> {
@@ -178,14 +197,21 @@ impl Backend {
 	}
 
 	pub async fn ensure_connected(&self) -> Result<(), String> {
+		if self.stub.is_some() {
+			return Ok(());
+		}
 		self.peer().await.map(|_| ())
 	}
 
 	pub async fn has_tool(&self, name: &str) -> bool {
-		let Ok((_, tools)) = self.peer().await else {
-			return false;
+		let present = if let Some(stub) = &self.stub {
+			stub.tools().contains(name)
+		} else {
+			let Ok((_, tools)) = self.peer().await else {
+				return false;
+			};
+			tools.contains(name)
 		};
-		let present = tools.contains(name);
 		if !present {
 			self.note_missing(name);
 		}
@@ -211,6 +237,13 @@ impl Backend {
 	}
 
 	pub async fn call(&self, name: &str, arguments: Value) -> Result<Value, CallFailure> {
+		if let Some(stub) = &self.stub {
+			if !stub.tools().contains(name) {
+				self.note_missing(name);
+				return Err(CallFailure::Missing(name.to_owned()));
+			}
+			return stub.call(name, arguments);
+		}
 		let arguments = match arguments {
 			Value::Object(map) => map,
 			_ => serde_json::Map::new()

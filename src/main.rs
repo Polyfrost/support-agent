@@ -2,6 +2,7 @@ mod agent;
 mod anthropic;
 mod backend;
 mod config;
+mod eval;
 mod events;
 mod keepalive;
 mod render;
@@ -9,7 +10,14 @@ mod scheduler;
 mod tools;
 mod turn;
 
-use std::{collections::HashSet, process::ExitCode, sync::Arc, time::Duration};
+use std::{
+	collections::HashSet,
+	env,
+	io::stderr,
+	process::ExitCode,
+	sync::Arc,
+	time::Duration
+};
 
 use reqwest::Client;
 use tokio::sync::watch;
@@ -73,18 +81,27 @@ async fn check_tools(agent: &Agent) {
 
 #[tokio::main]
 async fn main() -> ExitCode {
-	tracing_subscriber::fmt()
-		.with_env_filter(
-			EnvFilter::try_from_env("SUPPORT_AGENT_LOG")
-				.unwrap_or_else(|_| EnvFilter::new("info"))
-		)
-		.init();
+	let args: Vec<String> = env::args().skip(1).collect();
+	let evaluating = args.first().is_some_and(|command| command == "eval");
+	let filter = EnvFilter::try_from_env("SUPPORT_AGENT_LOG")
+		.unwrap_or_else(|_| EnvFilter::new(if evaluating { "warn" } else { "info" }));
+	if evaluating {
+		tracing_subscriber::fmt()
+			.with_env_filter(filter)
+			.with_writer(stderr)
+			.init();
+	} else {
+		tracing_subscriber::fmt().with_env_filter(filter).init();
+	}
 	if rustls::crypto::ring::default_provider()
 		.install_default()
 		.is_err()
 	{
 		tracing::error!("couldn't set up TLS");
 		return ExitCode::FAILURE;
+	}
+	if evaluating {
+		return eval::main(&args[1..]).await;
 	}
 	let config = match Config::from_env() {
 		Ok(config) => config,

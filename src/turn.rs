@@ -7,7 +7,7 @@ use tokio::time::{Instant, timeout_at};
 use uuid::Uuid;
 
 use crate::{
-	agent::{Agent, CLASSIFY, DIGEST, MACRO, PROMPT_VERSION},
+	agent::{self, Agent, CLASSIFY, DIGEST, MACRO},
 	anthropic::{CallError, Message, Model},
 	backend::{CallFailure, ToolError},
 	render::{self, Digest, TurnView},
@@ -83,7 +83,15 @@ struct Started {
 	models: Vec<String>,
 	#[serde(default)]
 	pacing_step: u8,
-	budget: Budget
+	budget: Budget,
+	#[serde(default)]
+	link_approval_timeout_secs: Option<u64>,
+	#[serde(default)]
+	prompt_version: Option<String>,
+	#[serde(default)]
+	model: Option<String>,
+	#[serde(default)]
+	canary: bool
 }
 
 struct Turn<'a> {
@@ -95,6 +103,10 @@ struct Turn<'a> {
 	budget_tokens: u64,
 	used_tokens: u64,
 	over_budget_calls: u32,
+	link_approval_timeout_secs: Option<u64>,
+	prompt_version: &'a str,
+	main_model: Option<Model>,
+	ran_model: Model,
 	deadline: Instant,
 	highest: Option<Model>,
 	delivery: Option<String>,
@@ -109,6 +121,8 @@ fn ends_turn(error: &ToolError) -> bool {
 		|| error.is(409, "closed")
 		|| error.is(409, "paused")
 }
+
+fn hands_off(error: &ToolError) -> bool { error.is(409, "guardrail") }
 
 fn read_failure(failure: CallFailure) -> TurnError {
 	match failure {
@@ -368,11 +382,11 @@ impl Turn<'_> {
 		}
 		user.push_str("</messages>");
 		let answer = self.haiku_text(CLASSIFY, user, 16).await?;
-		Ok(answer
-			.trim()
-			.to_uppercase()
-			.starts_with("ACK")
-			.then_some(Outcome::Ack))
+		if !answer.trim().to_uppercase().starts_with("ACK") {
+			return Ok(None);
+		}
+		self.ran_model = Model::Haiku;
+		Ok(Some(Outcome::Ack))
 	}
 
 	async fn pick_macro(
@@ -468,10 +482,13 @@ impl Turn<'_> {
 		{
 			Ok(sent) => {
 				self.note_reply(&sent);
+				self.ran_model = Model::Haiku;
 				tracing::info!(ticket = %self.ticket_id, "Haiku picked a macro");
 				Ok(Some(self.outcome()))
 			}
 			Err(CallFailure::Tool(error)) if ends_turn(&error) => Err(TurnError::Stale),
+			Err(CallFailure::Tool(error)) if hands_off(&error) =>
+				Err(TurnError::HandedOff),
 			Err(error) => {
 				tracing::warn!(%error, "the macro reply failed, handing the turn to Sonnet");
 				Ok(None)
@@ -764,6 +781,8 @@ impl Turn<'_> {
 				true
 			)),
 			Err(CallFailure::Tool(error)) if ends_turn(&error) => Err(TurnError::Stale),
+			Err(CallFailure::Tool(error)) if hands_off(&error) =>
+				Err(TurnError::HandedOff),
 			Err(CallFailure::Tool(error)) => Ok(tool_result(&id, &error.text, true)),
 			Err(error @ CallFailure::Connection(_)) =>
 				Err(TurnError::Failed(error.to_string())),
@@ -781,8 +800,9 @@ impl Turn<'_> {
 		let mut model = if self.opus() && opus_issue_open(&notes) {
 			Model::Opus
 		} else {
-			Model::Sonnet
+			self.main_model.unwrap_or(Model::Sonnet)
 		};
+		self.ran_model = model;
 		let view = TurnView {
 			ticket,
 			history,
@@ -792,7 +812,9 @@ impl Turn<'_> {
 			opus_on: self.opus()
 		};
 		let persona = ticket.get("persona").and_then(Value::as_str);
-		let system = self.agent.system_blocks(persona);
+		let system = self
+			.agent
+			.system_blocks(self.prompt_version, persona, self.link_approval_timeout_secs);
 		let mut messages =
 			vec![json!({ "role": "user", "content": render::turn_message(&view) })];
 		let mut budget_noted = false;
@@ -809,6 +831,9 @@ impl Turn<'_> {
 			let started = Instant::now();
 			let message = self.model(model, &body).await?;
 			self.last_request = Some((model, body, started));
+			if self.delivery.is_none() {
+				self.ran_model = model;
+			}
 			let uses_tools = message.stop_reason.as_deref() == Some("tool_use");
 			let calls: Vec<Value> = message
 				.content
@@ -913,7 +938,8 @@ impl Turn<'_> {
 		let body = json!({
 			"outcome": outcome.as_str(),
 			"model": self.highest.map(Model::id),
-			"prompt_version": PROMPT_VERSION
+			"main_model": self.ran_model.id(),
+			"prompt_version": self.prompt_version
 		});
 		let ended = self
 			.agent
@@ -991,19 +1017,47 @@ pub async fn run(agent: Arc<Agent>, ticket_id: Uuid) -> Disposition {
 			agent.config.keys.keys().next().cloned().unwrap_or_default(),
 		None => String::new()
 	};
+	let models: Vec<Model> = started
+		.models
+		.iter()
+		.filter_map(|tier| Model::from_tier(tier))
+		.collect();
+	let main_model = started
+		.model
+		.as_deref()
+		.map(str::trim)
+		.filter(|name| !name.is_empty())
+		.and_then(|name| match Model::from_name(name) {
+			Some(model) if models.contains(&model) => Some(model),
+			Some(model) => {
+				tracing::info!(
+					model = model.tier(),
+					"the turn's model isn't allowed right now, running the default"
+				);
+				None
+			}
+			None => {
+				tracing::warn!(
+					model = name,
+					"this build doesn't know the turn's model, running the default"
+				);
+				None
+			}
+		});
+	let prompt_version = agent::prompt_version(started.prompt_version.as_deref());
 	let mut turn = Turn {
 		agent: &agent,
 		ticket_id,
 		turn_id: started.turn_id,
 		key_ref,
-		models: started
-			.models
-			.iter()
-			.filter_map(|tier| Model::from_tier(tier))
-			.collect(),
+		models,
 		budget_tokens: started.budget.tokens,
 		used_tokens: 0,
 		over_budget_calls: 0,
+		link_approval_timeout_secs: started.link_approval_timeout_secs,
+		prompt_version: prompt_version.unwrap_or_else(|requested| requested),
+		main_model,
+		ran_model: main_model.unwrap_or(Model::Sonnet),
 		deadline: Instant::now() + TURN_LIMIT,
 		highest: None,
 		delivery: None,
@@ -1016,9 +1070,16 @@ pub async fn run(agent: Arc<Agent>, ticket_id: Uuid) -> Disposition {
 		turn = %turn.turn_id,
 		key_ref = %turn.key_ref,
 		pacing_step = started.pacing_step,
+		prompt_version = turn.prompt_version,
+		model = turn.main_model.unwrap_or(Model::Sonnet).tier(),
+		canary = started.canary,
 		"turn started"
 	);
-	let result = if agent.anthropic.has_key(&turn.key_ref) {
+	let result = if let Err(requested) = prompt_version {
+		Err(TurnError::Failed(format!(
+			"this build doesn't hold prompt version {requested}"
+		)))
+	} else if agent.anthropic.has_key(&turn.key_ref) {
 		match timeout_at(turn.deadline, turn.body()).await {
 			Ok(result) => result,
 			Err(_) => Err(TurnError::Failed("the turn ran over its time".to_owned()))
