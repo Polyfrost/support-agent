@@ -46,6 +46,7 @@ impl KeepAlive {
 		if let Value::Object(map) = &mut body {
 			map.insert("max_tokens".to_owned(), json!(0));
 			map.remove("stream");
+			map.remove("fallbacks");
 		}
 		if let Ok(mut entries) = self.entries.lock() {
 			entries.insert(ticket_id, Entry {

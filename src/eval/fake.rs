@@ -44,7 +44,8 @@ fn text_message(body: &Value, text: &str) -> Message {
 	Message {
 		content: vec![json!({ "type": "text", "text": text })],
 		stop_reason: Some("end_turn".to_owned()),
-		usage: usage(body, 20)
+		usage: usage(body, 20),
+		..Message::default()
 	}
 }
 
@@ -142,7 +143,8 @@ impl FakeModel for Scripted {
 			(1, Some(turn)) => Ok(Message {
 				content: self.first_step(turn),
 				stop_reason: Some("tool_use".to_owned()),
-				usage: usage(body, 300)
+				usage: usage(body, 300),
+				..Message::default()
 			}),
 			_ => Ok(text_message(body, "Done."))
 		}
