@@ -1348,7 +1348,12 @@ pub async fn run(
 		.await
 	{
 		Ok(started) => started,
-		Err(failure) => return start_failure(failure)
+		Err(failure) => {
+			if matches!(failure, CallFailure::Missing(_)) {
+				agent.backend.note_denied();
+			}
+			return start_failure(failure);
+		}
 	};
 	let started: Started = match serde_json::from_value(started) {
 		Ok(started) => started,

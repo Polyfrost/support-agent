@@ -17,7 +17,7 @@ Set these, then start `target/release/support-agent`.
 | Variable | Required | What it is |
 |---|---|---|
 | `SUPPORT_AGENT_BACKEND_URL` | yes | plus-backend's base URL, for example `https://api.polyfrost.org` |
-| `SUPPORT_AGENT_TOKEN` | yes | An API token with the `support_agent` scope |
+| `SUPPORT_AGENT_TOKEN` | yes | An API token with the `support_agent` scope and the `SUPPORT_AGENT` permission. The worker checks both at startup and exits with an error naming what's missing |
 | `SUPPORT_AGENT_KEYS` | yes | Claude API keys as `key_ref=key` pairs separated by commas. The backend picks the `key_ref` for each turn |
 | `SUPPORT_AGENT_ANTHROPIC_URL` | no | Defaults to `https://api.anthropic.com` |
 | `SUPPORT_AGENT_CONCURRENCY` | no | Turns running at once. Defaults to 4 |

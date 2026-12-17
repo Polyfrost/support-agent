@@ -24,18 +24,21 @@ use std::{
 	time::Duration
 };
 
-use reqwest::Client;
-use tokio::sync::watch;
+use reqwest::{Client, StatusCode};
+use serde_json::Value;
+use tokio::{sync::watch, time::sleep};
 use tracing_subscriber::EnvFilter;
 use uuid::Uuid;
 
 use crate::{
 	agent::Agent,
 	anthropic::Anthropic,
-	backend::Backend,
+	backend::{Backend, RUN_HEADER, TOKEN_HEADER, TOKEN_HINT},
 	config::Config,
 	scheduler::Scheduler
 };
+
+const TOOL_CHECK: Duration = Duration::from_mins(5);
 
 async fn stop_signal() {
 	#[cfg(unix)]
@@ -74,13 +77,90 @@ async fn stop_signal() {
 	}
 }
 
-async fn check_tools(agent: &Agent) {
-	if let Err(error) = agent.backend.ensure_connected().await {
-		tracing::warn!(%error, "couldn't reach the MCP server yet, retrying on the first call");
-		return;
+async fn probe(agent: &Agent) -> Result<(), String> {
+	let url = format!("{}/v1/agent/support/work", agent.config.backend_url);
+	let response = match agent
+		.http
+		.get(&url)
+		.header(TOKEN_HEADER, agent.config.token.expose())
+		.header(RUN_HEADER, agent.run_id.to_string())
+		.send()
+		.await
+	{
+		Ok(response) => response,
+		Err(error) => {
+			tracing::warn!(error = %error.without_url(), "couldn't reach the backend yet");
+			return Ok(());
+		}
+	};
+	let status = response.status();
+	if status.is_success() {
+		return Ok(());
+	}
+	let message = response
+		.json::<Value>()
+		.await
+		.ok()
+		.and_then(|body| body.get("message").and_then(Value::as_str).map(str::to_owned))
+		.unwrap_or_default();
+	match status {
+		StatusCode::FORBIDDEN if message.contains("is off") => {
+			tracing::warn!(
+				"the support agent is off in the backend settings; turns start once it's on"
+			);
+			Ok(())
+		}
+		StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => Err(format!(
+			"the backend refused the worker's token ({status}: {message}); {TOKEN_HINT}"
+		)),
+		_ => {
+			tracing::warn!(%status, "the backend's work list answered with an error");
+			Ok(())
+		}
+	}
+}
+
+async fn check_tools(agent: &Agent) -> Result<(), String> {
+	probe(agent).await?;
+	let offered = match agent.backend.relist().await {
+		Ok(offered) => offered,
+		Err(error) if backend::refused(&error) => {
+			return Err(format!(
+				"the backend's MCP server refused the worker's token ({error}); {TOKEN_HINT}"
+			));
+		}
+		Err(error) => {
+			tracing::warn!(%error, "couldn't reach the MCP server yet, retrying on the first call");
+			return Ok(());
+		}
+	};
+	let lacking = backend::lacking(&offered);
+	if !lacking.is_empty() {
+		return Err(format!(
+			"the backend offers this token {} tools and none of {}; {TOKEN_HINT}",
+			offered.len(),
+			lacking.join(", ")
+		));
 	}
 	for tool in tools::BACKEND_TOOLS {
 		agent.backend.has_tool(tool).await;
+	}
+	Ok(())
+}
+
+async fn watch_tools(agent: Arc<Agent>, mut shutdown: watch::Receiver<bool>) {
+	loop {
+		tokio::select! {
+			() = sleep(TOOL_CHECK) => {}
+			_ = shutdown.changed() => return
+		}
+		if let Err(error) = agent.backend.relist().await {
+			if backend::refused(&error) {
+				tracing::error!(%error, "the MCP server refused the worker's token: {TOKEN_HINT}");
+			} else {
+				tracing::warn!(%error, "couldn't read the MCP tool list");
+			}
+		}
 	}
 }
 
@@ -147,7 +227,10 @@ async fn main() -> ExitCode {
 		only_tickets = agent.config.tickets.as_ref().map(HashSet::len),
 		"support agent starting"
 	);
-	check_tools(&agent).await;
+	if let Err(error) = check_tools(&agent).await {
+		tracing::error!("{error}");
+		return ExitCode::FAILURE;
+	}
 
 	let (stop, stopped) = watch::channel(false);
 	let scheduler = Arc::new(Scheduler::new(agent.config.tickets.clone()));
@@ -165,6 +248,7 @@ async fn main() -> ExitCode {
 	));
 	let keepalive = tokio::spawn(keepalive::run(agent.clone(), stopped.clone()));
 	let library = tokio::spawn(agent::library(agent.clone(), stopped.clone()));
+	let tool_watch = tokio::spawn(watch_tools(agent.clone(), stopped.clone()));
 	let repos = tokio::spawn(repos::warm(agent.clone(), stopped.clone()));
 	let turns = tokio::spawn(scheduler::run(agent.clone(), scheduler, stopped));
 
@@ -175,6 +259,7 @@ async fn main() -> ExitCode {
 	let _ = poll.await;
 	let _ = keepalive.await;
 	let _ = library.await;
+	let _ = tool_watch.await;
 	repos.abort();
 	let _ = repos.await;
 	let _ = turns.await;

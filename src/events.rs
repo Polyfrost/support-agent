@@ -2,7 +2,7 @@ use std::{sync::Arc, time::Duration};
 
 use chrono::{DateTime, Utc};
 use futures::StreamExt;
-use reqwest::{Client, header::ACCEPT};
+use reqwest::{Client, StatusCode, header::ACCEPT};
 use serde_json::{Value, json};
 use tokio::{
 	sync::watch,
@@ -12,7 +12,7 @@ use uuid::Uuid;
 
 use crate::{
 	agent::Agent,
-	backend::{RUN_HEADER, TOKEN_HEADER},
+	backend::{RUN_HEADER, TOKEN_HEADER, TOKEN_HINT},
 	scheduler::Scheduler
 };
 
@@ -178,8 +178,23 @@ async fn listen(
 		.send()
 		.await
 		.map_err(|error| error.without_url().to_string())?;
-	if !response.status().is_success() {
-		return Err(format!("the event stream answered {}", response.status()));
+	let status = response.status();
+	if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
+		agent.backend.note_denied();
+		let message = response
+			.json::<Value>()
+			.await
+			.ok()
+			.and_then(|body| body.get("message").and_then(Value::as_str).map(str::to_owned))
+			.unwrap_or_default();
+		if message.contains("is off") {
+			return Err(format!("the event stream answered {status}: {message}"));
+		}
+		tracing::error!(%status, message, "the event stream refused the worker's token: {TOKEN_HINT}");
+		return Err(format!("the event stream answered {status}"));
+	}
+	if !status.is_success() {
+		return Err(format!("the event stream answered {status}"));
 	}
 	tracing::info!("listening for agent events");
 	{
