@@ -69,6 +69,7 @@ const BUDGET_NOTE: &str =
 const ATTACHMENT_TEXT: &str = "support_agent_attachment_text";
 const MACROS: &str = "support_agent_macros";
 const READ_MACRO: &str = "get_support_agent_macro";
+const REFUSED: &str = "model_refused";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Disposition {
@@ -107,6 +108,7 @@ enum TurnError {
 	HandedOff,
 	Balance,
 	SlowTools,
+	Refused(String),
 	Failed(String)
 }
 
@@ -361,8 +363,18 @@ impl Turn<'_> {
 						&self.key_ref
 					)
 					.await;
-				if message.stop_reason.as_deref() == Some("refusal") {
-					return Err(TurnError::Failed(format!("{} refused", model.tier())));
+				if let Some(served) = message.served_by(model) {
+					tracing::info!(
+						ticket = %self.ticket_id,
+						requested = model.id(),
+						served,
+						"a fallback model answered"
+					);
+				}
+				if message.refused() {
+					let reason = message.refusal_reason();
+					tracing::warn!(ticket = %self.ticket_id, model = model.tier(), %reason, "the model refused");
+					return Err(TurnError::Refused(reason));
 				}
 				Ok(message)
 			}
@@ -385,7 +397,11 @@ impl Turn<'_> {
 			"system": [{ "type": "text", "text": system.trim_end() }],
 			"messages": [{ "role": "user", "content": user }]
 		});
-		Ok(self.model(Model::Haiku, &body).await?.text())
+		match self.model(Model::Haiku, &body).await {
+			Ok(message) => Ok(message.text()),
+			Err(TurnError::Refused(_)) => Ok(String::new()),
+			Err(error) => Err(error)
+		}
 	}
 
 	async fn read(&self, tool: &str, arguments: Value) -> Result<Value, TurnError> {
@@ -854,7 +870,7 @@ impl Turn<'_> {
 		system: &Value,
 		messages: &[Value]
 	) -> Value {
-		json!({
+		let mut body = json!({
 			"model": model.id(),
 			"max_tokens": MAIN_MAX_TOKENS,
 			"thinking": { "type": "adaptive" },
@@ -863,7 +879,11 @@ impl Turn<'_> {
 			"system": system,
 			"tools": self.agent.tools(),
 			"messages": messages
-		})
+		});
+		if model.has_fallbacks() {
+			body["fallbacks"] = json!("default");
+		}
+		body
 	}
 
 	async fn timed<T>(&mut self, work: impl Future<Output = T>) -> Result<T, Slow> {
@@ -1220,6 +1240,30 @@ impl Turn<'_> {
 		}
 	}
 
+	async fn hand_off_refusal(&mut self, reason: &str) -> bool {
+		let handed = self
+			.agent
+			.backend
+			.call(
+				"support_agent_handoff",
+				json!({
+					"id": self.ticket_id,
+					"body": { "turn_id": self.turn_id, "reason": REFUSED, "summary": reason }
+				})
+			)
+			.await;
+		match handed {
+			Ok(_) => {
+				self.handed = true;
+				true
+			}
+			Err(error) => {
+				tracing::warn!(ticket = %self.ticket_id, %error, "couldn't hand off after a refusal");
+				false
+			}
+		}
+	}
+
 	async fn end(&self, outcome: Outcome) {
 		self.end_with(json!({ "outcome": outcome.as_str() })).await;
 	}
@@ -1430,6 +1474,20 @@ pub async fn run(
 			turn.end_slow().await;
 			Disposition::Failed
 		}
+		Err(TurnError::Refused(_)) if turn.delivery.is_some() || turn.handed => {
+			tracing::info!(ticket = %ticket_id, "the model refused after this turn already answered");
+			turn.end(turn.outcome()).await;
+			Disposition::Done
+		}
+		Err(TurnError::Refused(reason)) =>
+			if turn.hand_off_refusal(&reason).await {
+				tracing::info!(ticket = %ticket_id, %reason, "handed the ticket to a person after a refusal");
+				turn.end(Outcome::Handoff).await;
+				Disposition::Drop
+			} else {
+				turn.end(Outcome::Error).await;
+				Disposition::Failed
+			},
 		Err(TurnError::Failed(reason)) => {
 			tracing::warn!(ticket = %ticket_id, %reason, "the turn failed");
 			turn.end(Outcome::Error).await;

@@ -9,6 +9,7 @@ use tokio::time::{Instant, sleep};
 use crate::config::Secret;
 
 pub const API_VERSION: &str = "2026-10-21";
+pub const FALLBACK_BETA: &str = "server-side-fallback-2026-07-01";
 const MAX_RETRIES: u32 = 2;
 const MAX_RATE_WAITS: u32 = 5;
 const CALL_TIMEOUT: Duration = Duration::from_secs(280);
@@ -63,6 +64,8 @@ impl Model {
 				.find(|model| model.id() == name)
 		})
 	}
+
+	pub fn has_fallbacks(self) -> bool { matches!(self, Self::Sonnet | Self::Opus) }
 
 	fn prices(self, prompt_tokens: u64) -> Prices {
 		match self {
@@ -128,17 +131,60 @@ impl Usage {
 	}
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
+pub struct StopDetails {
+	#[serde(default)]
+	pub category: Option<String>,
+	#[serde(default)]
+	pub explanation: Option<String>
+}
+
+#[derive(Debug, Default, Deserialize)]
 pub struct Message {
+	#[serde(default)]
+	pub model: Option<String>,
 	#[serde(default)]
 	pub content: Vec<Value>,
 	#[serde(default)]
 	pub stop_reason: Option<String>,
 	#[serde(default)]
+	pub stop_details: Option<StopDetails>,
+	#[serde(default)]
 	pub usage: Usage
 }
 
 impl Message {
+	pub fn refused(&self) -> bool { self.stop_reason.as_deref() == Some("refusal") }
+
+	pub fn refusal_reason(&self) -> String {
+		let details = self.stop_details.as_ref();
+		let category = details
+			.and_then(|details| details.category.as_deref())
+			.map(str::trim)
+			.filter(|category| !category.is_empty());
+		let mut reason = match category {
+			Some(category) => {
+				format!("The model declined to answer (category: {category}).")
+			}
+			None => "The model declined to answer (no category given).".to_owned()
+		};
+		if let Some(explanation) = details
+			.and_then(|details| details.explanation.as_deref())
+			.map(str::trim)
+			.filter(|explanation| !explanation.is_empty())
+		{
+			reason.push(' ');
+			reason.push_str(explanation);
+		}
+		reason
+	}
+
+	pub fn served_by(&self, requested: Model) -> Option<&str> {
+		self.model
+			.as_deref()
+			.filter(|served| !served.is_empty() && *served != requested.id())
+	}
+
 	pub fn text(&self) -> String {
 		self.content
 			.iter()
@@ -155,8 +201,12 @@ pub enum CallError {
 	UnknownKey(String),
 	#[error("the key's organization is out of credit")]
 	Balance,
-	#[error("the API answered {status} {kind}")]
-	Api { status: u16, kind: String },
+	#[error("the API answered {status} {kind}: {message}")]
+	Api {
+		status: u16,
+		kind: String,
+		message: String
+	},
 	#[error("the request failed: {0}")]
 	Transport(String),
 	#[error("the turn ran out of time")]
@@ -173,6 +223,8 @@ struct ErrorBody {
 struct ErrorDetail {
 	#[serde(default, rename = "type")]
 	kind: String,
+	#[serde(default)]
+	message: String,
 	#[serde(default)]
 	details: Option<ErrorCode>
 }
@@ -264,11 +316,15 @@ impl Anthropic {
 			if now >= deadline {
 				return Err(CallError::Deadline);
 			}
-			let sent = self
+			let mut request = self
 				.http
 				.post(&url)
 				.header("x-api-key", key.expose())
-				.header("anthropic-version", API_VERSION)
+				.header("anthropic-version", API_VERSION);
+			if body.get("fallbacks").is_some() {
+				request = request.header("anthropic-beta", FALLBACK_BETA);
+			}
+			let sent = request
 				.timeout((deadline - now).min(CALL_TIMEOUT))
 				.json(body)
 				.send()
@@ -297,7 +353,8 @@ impl Anthropic {
 					if !retryable(status) || !allowed {
 						return Err(CallError::Api {
 							status: status.as_u16(),
-							kind: error.kind
+							kind: error.kind,
+							message: error.message
 						});
 					}
 					if rate_limited {

@@ -97,7 +97,7 @@ fn index(articles: Option<&Value>, macros: Option<&Value>) -> String {
 pub fn prompt_version(requested: Option<&str>) -> Result<&'static str, &str> {
 	let Some(requested) = requested.map(str::trim).filter(|text| !text.is_empty())
 	else {
-		return Ok(PREVIOUS_PROMPT_VERSION);
+		return Ok(PROMPT_VERSION);
 	};
 	PROMPTS
 		.iter()
