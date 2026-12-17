@@ -108,7 +108,7 @@ The dataset has one ticket per line:
 
 ## Code tools
 
-`search_code`, `find_files` and `read_code` work on any public GitHub repo. The agent clones a repo on first use (shallow, default branch), fetches it again when it's over 30 minutes old, keeps repos used in the last 3 days fetched in the background, and deletes repos unused for 14 days.
+`search_code`, `find_files` and `read_code` work on any public GitHub repo of at most 200 MB, checked with the GitHub API before cloning. The agent clones a repo on first use (shallow, default branch, at most 2 at once), fetches it again when it's over an hour old, keeps repos used in the last 3 days fetched in the background, and deletes repos unused for 14 days. When the cache passes 2 GB, the least recently used repos go first. Git runs without the global or system config and never prompts.
 
 ## Spark profiles
 
@@ -132,8 +132,9 @@ Ctrl+C, SIGTERM on Linux or Ctrl+Break on Windows. Running turns get the grace p
 2. Short follow-ups ("thanks", "ok") get a cheap ACK/RUN check on Haiku, and the turn ends there when nothing needs an answer.
 3. A first message that fits a canned reply gets a Haiku macro pick.
 4. New logs and crash reports are read by Haiku into a short digest. The backend screens each digest before Sonnet sees it.
-5. Sonnet works the ticket with the agent tools, and can move the turn to Opus when it's stuck. A turn sends at most one reply.
-6. Usage and cost go back to the backend after every model call.
+5. Sonnet works the ticket with the agent tools, and can move the turn to Opus when it's stuck. A turn sends at most one reply. Each lookup gets at most 90 seconds and always leaves a minute of the turn for the reply; one that runs over tells the model to try something else. A turn that still runs out of time mostly waiting on tools counts for the ticket but not toward the circuit breaker.
+6. On a daily check (a wake whose only reason is `audit`), a reply or file request goes out only when the model says which promise was broken.
+7. Usage and cost go back to the backend after every model call.
 
 When a key's organization runs out of credit, the turn tells the backend and retries once on the next key.
 
