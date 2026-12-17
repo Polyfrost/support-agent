@@ -14,6 +14,14 @@ pub struct Digest {
 	pub raw: String
 }
 
+pub struct KbArticle {
+	pub id: String,
+	pub title: String,
+	pub category: String,
+	pub stale: bool,
+	pub body: String
+}
+
 #[derive(Clone)]
 pub struct RawSlice {
 	pub order: usize,
@@ -27,6 +35,7 @@ pub struct TurnView<'a> {
 	pub history: Option<&'a Value>,
 	pub incidents: Option<&'a Value>,
 	pub digests: &'a [Digest],
+	pub articles: &'a [KbArticle],
 	pub model: Model,
 	pub opus_on: bool
 }
@@ -512,6 +521,21 @@ pub fn turn_message(view: &TurnView<'_>) -> String {
 	out.push_str("</messages>\n<whispers>\n");
 	whispers(ticket, &mut out);
 	out.push_str("</whispers>\n</ticket>\n");
+	if !view.articles.is_empty() {
+		out.push_str("<kb_articles>\n");
+		for article in view.articles {
+			let stale = if article.stale { " stale=\"yes\"" } else { "" };
+			let _ = writeln!(
+				out,
+				"<article id=\"{}\" title=\"{}\" category=\"{}\"{stale}>\n{}\n</article>",
+				attr(&article.id),
+				attr(&article.title),
+				attr(&article.category),
+				article.body.trim()
+			);
+		}
+		out.push_str("</kb_articles>\n");
+	}
 	let incidents = view.incidents.map(plain).unwrap_or_default();
 	let _ = write!(out, "<active_incidents>{incidents}</active_incidents>");
 	out

@@ -32,6 +32,7 @@ pub const BACKEND_TOOLS: &[&str] = &[
 	"support_agent_incidents",
 	"support_agent_attachment_text",
 	"support_agent_articles",
+	"get_support_agent_article",
 	"support_agent_macros",
 	"get_support_agent_macro",
 	"support_agent_release_notes",
@@ -57,6 +58,7 @@ pub const BACKEND_TOOLS: &[&str] = &[
 const ROUTED: &[(&str, &str)] = &[
 	("read_log", "support_agent_attachment_text"),
 	("search_articles", "support_agent_articles"),
+	("read_article", "get_support_agent_article"),
 	("list_macros", "support_agent_macros"),
 	("read_macro", "get_support_agent_macro"),
 	("release_notes", "support_agent_release_notes"),
@@ -183,15 +185,26 @@ pub fn definitions() -> Value {
 		),
 		tool(
 			"search_articles",
-			"Search the Knowledgebase. Returns the full text of matching fresh \
-			 articles. Articles are the agreed answers and win over macros and older \
-			 replies.",
+			"Search the Knowledgebase by words from the problem. Returns the best \
+			 matches with the start of their text; read_article gives the whole \
+			 article. Articles are the agreed answers and win over macros and older \
+			 replies. stale=true means the article wasn't checked recently, so check \
+			 anything version-specific in it.",
 			object(
 				&json!({
 					"q": {"type": "string", "description": "What to look for."},
 					"category": {"type": "string", "description": "Optional ticket category to narrow the search."}
 				}),
 				&["q"]
+			)
+		),
+		tool(
+			"read_article",
+			"Read one Knowledgebase article's whole text by its id, from the \
+			 Knowledgebase index, <kb_articles> or search_articles.",
+			object(
+				&json!({"article_id": {"type": "string", "description": "The article's id."}}),
+				&["article_id"]
 			)
 		),
 		tool(
@@ -627,6 +640,11 @@ pub fn route(name: &str, input: &Value, ticket_id: Uuid, turn_id: Uuid) -> Optio
 		}
 		"search_articles" =>
 			read("support_agent_articles", pick(input, &["q", "category"])),
+		"read_article" => {
+			let mut arguments = Map::new();
+			arguments.insert("id".to_owned(), input.get("article_id")?.clone());
+			read("get_support_agent_article", arguments)
+		}
 		"list_macros" => read("support_agent_macros", pick(input, &["q", "category"])),
 		"read_macro" => {
 			let mut arguments = Map::new();

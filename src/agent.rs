@@ -56,34 +56,40 @@ fn field<'a>(value: &'a Value, key: &str) -> &'a str {
 }
 
 fn index(articles: Option<&Value>, macros: Option<&Value>) -> String {
-	let rows = |value: Option<&Value>, name: &str| -> Vec<String> {
+	let rows = |value: Option<&Value>, name: &str, keep_stale: bool| -> Vec<String> {
 		let mut rows: Vec<String> = value
 			.map(entries)
 			.unwrap_or_default()
 			.into_iter()
-			.filter(|entry| entry.get("stale").and_then(Value::as_bool) != Some(true))
-			.map(|entry| {
-				format!(
-					"- {} | {} | {}",
+			.filter_map(|entry| {
+				let stale = entry.get("stale").and_then(Value::as_bool) == Some(true);
+				if stale && !keep_stale {
+					return None;
+				}
+				Some(format!(
+					"- {} | {} | {}{}",
 					field(entry, "id"),
 					field(entry, "category"),
-					field(entry, name)
-				)
+					field(entry, name),
+					if stale { " | stale" } else { "" }
+				))
 			})
 			.collect();
 		rows.sort();
 		rows
 	};
 	let mut sections = Vec::new();
-	let articles = rows(articles, "title");
+	let articles = rows(articles, "title", true);
 	if !articles.is_empty() {
 		sections.push(format!(
-			"# Knowledgebase index\n\nid | category | title. Read the full text with \
-			 search_articles before you answer from an article.\n\n{}",
+			"# Knowledgebase index\n\nid | category | title, with stale on articles \
+			 that weren't checked recently. The best matches for the ticket come with \
+			 the turn in <kb_articles>; read any other article with read_article before \
+			 you answer from it.\n\n{}",
 			articles.join("\n")
 		));
 	}
-	let macros = rows(macros, "name");
+	let macros = rows(macros, "name", false);
 	if !macros.is_empty() {
 		sections.push(format!(
 			"# Macro index\n\nid | category | name. Read a macro filled in for the \

@@ -1,8 +1,7 @@
-use std::{fmt::Write, sync::Arc, time::Duration};
-
-use futures::future::{join_all, join3};
+use std::{collections::HashSet, fmt::Write, sync::Arc, time::Duration};
 
 use chrono::{DateTime, FixedOffset};
+use futures::future::{join, join_all, join3};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::time::{Instant, timeout, timeout_at};
@@ -13,7 +12,7 @@ use crate::{
 	anthropic::{CallError, Message, Model},
 	backend::{CallFailure, ToolError},
 	mods::Source,
-	render::{self, Digest, RawSlice, TurnView},
+	render::{self, Digest, KbArticle, RawSlice, TurnView},
 	spark,
 	tools::{self, Kind, USE_OPUS}
 };
@@ -73,6 +72,14 @@ const ATTACHMENT_TEXT: &str = "support_agent_attachment_text";
 const MACROS: &str = "support_agent_macros";
 const READ_MACRO: &str = "get_support_agent_macro";
 const REFUSED: &str = "model_refused";
+const ARTICLES: &str = "support_agent_articles";
+const KB_QUERY_CHARS: usize = 200;
+const KB_PICKS: usize = 3;
+const KB_MIN_SCORE: u64 = 3;
+const KB_TURN_CHARS: usize = 24_000;
+const KB_ARTICLE_CHARS: usize = 12_000;
+const KB_PREVIEW_CHARS: usize = 1_200;
+const KB_CUT_NOTE: &str = "[The rest is cut. Read the whole article with read_article.]";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Disposition {
@@ -246,6 +253,94 @@ fn latest_player_words(ticket: &Value) -> String {
 		.rfind(|message| kind_of(message) == "contact")
 		.map(|message| render::unwrap(&render::text(message, "content")).to_owned())
 		.unwrap_or_default()
+}
+
+fn kb_query(ticket: &Value) -> String {
+	let mut query = String::new();
+	let mut seen = HashSet::new();
+	for word in
+		latest_player_words(ticket).split(|character: char| !character.is_alphanumeric())
+	{
+		let word = word.to_lowercase();
+		if word.chars().count() < 3 || !seen.insert(word.clone()) {
+			continue;
+		}
+		if query.len() + word.len() + 1 > KB_QUERY_CHARS {
+			break;
+		}
+		if !query.is_empty() {
+			query.push(' ');
+		}
+		query.push_str(&word);
+	}
+	query
+}
+
+fn cut_article(text: &str, limit: usize) -> Option<String> {
+	if text.chars().count() <= limit {
+		return None;
+	}
+	let head: String = text.chars().take(limit).collect();
+	Some(format!("{}\n{KB_CUT_NOTE}", head.trim_end()))
+}
+
+fn kb_picks(found: &Value) -> Vec<KbArticle> {
+	let entries = list(found, "items");
+	let score = |entry: &Value| entry.get("score").and_then(Value::as_u64).unwrap_or(0);
+	let floor = KB_MIN_SCORE.max(entries.first().map_or(0, score) / 2);
+	let mut left = KB_TURN_CHARS;
+	let mut picks = Vec::new();
+	for entry in entries {
+		if score(entry) < floor || picks.len() >= KB_PICKS || left < MIN_SLICE_CHARS {
+			break;
+		}
+		let body = render::unwrap(&render::text(entry, "body")).to_owned();
+		let body = cut_article(&body, left.min(KB_ARTICLE_CHARS)).unwrap_or(body);
+		left = left.saturating_sub(body.chars().count());
+		picks.push(KbArticle {
+			id: render::text(entry, "id"),
+			title: render::unwrap(&render::text(entry, "title")).to_owned(),
+			category: render::text(entry, "category"),
+			stale: entry.get("stale").and_then(Value::as_bool) == Some(true),
+			body
+		});
+	}
+	picks
+}
+
+async fn kb_articles(agent: &Agent, ticket: &Value) -> Vec<KbArticle> {
+	let query = kb_query(ticket);
+	if query.is_empty() {
+		return Vec::new();
+	}
+	let mut arguments = json!({ "q": query });
+	let category = render::text(ticket, "category");
+	if !category.is_empty() {
+		arguments["category"] = json!(category);
+	}
+	match agent.backend.call(ARTICLES, arguments).await {
+		Ok(found) => kb_picks(&found),
+		Err(CallFailure::Missing(_)) => Vec::new(),
+		Err(error) => {
+			tracing::warn!(%error, "couldn't search the Knowledgebase for the turn");
+			Vec::new()
+		}
+	}
+}
+
+fn shorten_articles(found: &mut Value) {
+	let Some(entries) = found.get_mut("items").and_then(Value::as_array_mut) else {
+		return;
+	};
+	for entry in entries {
+		let short = entry
+			.get("body")
+			.and_then(Value::as_str)
+			.and_then(|body| cut_article(render::unwrap(body), KB_PREVIEW_CHARS));
+		if let Some(short) = short {
+			entry["body"] = json!(short);
+		}
+	}
 }
 
 fn opus_issue_open(notes: &str) -> bool {
@@ -791,6 +886,7 @@ impl Turn<'_> {
 			history,
 			incidents: None,
 			digests: &[],
+			articles: &[],
 			model: Model::Haiku,
 			opus_on: false
 		};
@@ -1151,7 +1247,10 @@ impl Turn<'_> {
 			agent.backend.call(route.tool, route.arguments).await
 		};
 		match called {
-			Ok(value) => {
+			Ok(mut value) => {
+				if name == "search_articles" {
+					shorten_articles(&mut value);
+				}
 				match route.kind {
 					Kind::Reply => self.note_reply(&value),
 					Kind::Handoff => self.handed = true,
@@ -1182,7 +1281,8 @@ impl Turn<'_> {
 		ticket: &Value,
 		history: Option<&Value>,
 		incidents: Option<&Value>,
-		digests: &[Digest]
+		digests: &[Digest],
+		articles: &[KbArticle]
 	) -> Result<Outcome, TurnError> {
 		let notes = render::text(ticket, "agent_notes");
 		let mut model = if self.opus() && opus_issue_open(&notes) {
@@ -1196,6 +1296,7 @@ impl Turn<'_> {
 			history,
 			incidents,
 			digests,
+			articles,
 			model,
 			opus_on: self.opus()
 		};
@@ -1268,7 +1369,9 @@ impl Turn<'_> {
 
 	async fn attempt(&mut self) -> Result<Outcome, TurnError> {
 		let (ticket, history, incidents) = join3(
-			Box::pin(self.read("get_support_agent_ticket", json!({ "id": self.ticket_id }))),
+			Box::pin(
+				self.read("get_support_agent_ticket", json!({ "id": self.ticket_id }))
+			),
 			Box::pin(self.optional(
 				"support_agent_contact_history",
 				json!({ "ticket_id": self.ticket_id })
@@ -1290,9 +1393,25 @@ impl Turn<'_> {
 		if let Some(outcome) = self.pick_macro(&ticket, history.as_ref()).await? {
 			return Ok(outcome);
 		}
-		let digests = self.digest_logs(&ticket).await?;
-		self.converse(&ticket, history.as_ref(), incidents.as_ref(), &digests)
-			.await
+		let agent = self.agent;
+		let audit_only = self.audit_only();
+		let (digests, articles) = join(Box::pin(self.digest_logs(&ticket)), async {
+			if audit_only {
+				Vec::new()
+			} else {
+				kb_articles(agent, &ticket).await
+			}
+		})
+		.await;
+		let digests = digests?;
+		self.converse(
+			&ticket,
+			history.as_ref(),
+			incidents.as_ref(),
+			&digests,
+			&articles
+		)
+		.await
 	}
 
 	async fn switch_key(&mut self) -> Result<(), TurnError> {

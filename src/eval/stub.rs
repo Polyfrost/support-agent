@@ -199,6 +199,27 @@ fn matches(entry: &Value, query: Option<&str>, category: Option<&str>) -> bool {
 		.any(|word| word.len() > 2 && haystack.contains(word))
 }
 
+fn score(entry: &Value, query: &str) -> u64 {
+	let haystack = entry.to_string().to_lowercase();
+	let title = entry
+		.get("title")
+		.and_then(Value::as_str)
+		.unwrap_or_default()
+		.to_lowercase();
+	query
+		.to_lowercase()
+		.split_whitespace()
+		.filter(|word| word.len() > 2)
+		.map(|word| {
+			if title.contains(word) {
+				3
+			} else {
+				u64::from(haystack.contains(word))
+			}
+		})
+		.sum()
+}
+
 fn slice(text: &str, arguments: &Value) -> Value {
 	let lines: Vec<&str> = text.lines().collect();
 	let total = lines.len();
@@ -766,19 +787,39 @@ impl Stub for ReplayStub {
 			"support_agent_incidents" => Ok(json!({ "items": self.library.incidents })),
 			"support_agent_attachment_text" => self.attachment(&arguments),
 			"support_agent_articles" => {
-				let items: Vec<&Value> = self
+				let query = arguments.get("q").and_then(Value::as_str);
+				let mut items: Vec<Value> = self
 					.library
 					.articles
 					.iter()
 					.filter(|entry| {
 						matches(
 							entry,
-							arguments.get("q").and_then(Value::as_str),
+							query,
 							arguments.get("category").and_then(Value::as_str)
 						)
 					})
+					.map(|entry| {
+						let mut entry = entry.clone();
+						if let Some(query) = query {
+							entry["score"] = json!(score(&entry, query));
+						}
+						entry
+					})
 					.collect();
+				items.sort_by_key(|entry| {
+					std::cmp::Reverse(entry.get("score").and_then(Value::as_u64))
+				});
 				Ok(json!({ "items": items }))
+			}
+			"get_support_agent_article" => {
+				let id = arguments.get("id").and_then(Value::as_str);
+				self.library
+					.articles
+					.iter()
+					.find(|entry| entry.get("id").and_then(Value::as_str) == id)
+					.cloned()
+					.ok_or_else(|| failure(404, "not_found", "No such article"))
 			}
 			"support_agent_macros" => {
 				let items: Vec<&Value> = self
