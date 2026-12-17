@@ -87,9 +87,6 @@ const PASS_ANCHORS: [&str; 10] = [
 	"Minecraft.tick"
 ];
 const WORLD_FRAMES: [&str; 2] = ["GameRenderer.renderLevel", "LevelRenderer.render"];
-// ponytail: matched on names, so obfuscated (intermediary/SRG) profiles from
-// before 26.1 never match; add mapped names if older-version tickets need the
-// menu check.
 const LOBBY_FRAMES: [&str; 5] = [
 	"processLobbyPost",
 	"LobbyScene",
@@ -107,9 +104,6 @@ enum Wire<'a> {
 	Bytes(&'a [u8])
 }
 
-/// One protobuf message's fields in wire order. Field numbers come from spark's
-/// schema (`spark-common/src/main/proto/spark/spark.proto` and
-/// `spark_sampler.proto`).
 #[derive(Default)]
 struct Msg<'a>(Vec<(u64, Wire<'a>)>);
 
@@ -198,8 +192,6 @@ impl<'a> Msg<'a> {
 			.map(|bytes| String::from_utf8_lossy(bytes).into_owned())
 	}
 
-	/// A nested message; a missing or broken one reads as empty, like proto3
-	/// defaults.
 	fn msg(&self, field: u64) -> Msg<'a> {
 		self.bytes(field)
 			.next()
@@ -242,7 +234,6 @@ impl<'a> Msg<'a> {
 		out
 	}
 
-	/// A `map<string, V>` field as (key, raw value) pairs.
 	fn map(&self, field: u64) -> Vec<(String, Msg<'a>)> {
 		self.bytes(field)
 			.filter_map(|entry| Msg::parse(entry).ok())
@@ -265,9 +256,6 @@ struct Sources {
 }
 
 impl Sources {
-	/// The mod that owns a frame, with spark-viewer's precedence: method and
-	/// line sources credit a mixin merged into a vanilla class to the mod that
-	/// injected it.
 	fn of(&self, class: &str, method: &str, desc: Option<&str>, line: u64) -> String {
 		let found = desc
 			.filter(|desc| !desc.is_empty())
@@ -320,7 +308,6 @@ fn contains_any(text: &str, needles: &[&str]) -> bool {
 
 fn last_segment(class: &str) -> &str { class.rsplit('.').next().unwrap_or(class) }
 
-/// One thread's call tree. Indices are spark's flattened `StackTraceNode` list.
 struct Thread {
 	wall: f64,
 	total: Vec<f64>,
@@ -382,8 +369,6 @@ impl Thread {
 					.collect()
 			})
 			.collect();
-		// Keep each node under one parent, reachable from a root, so a malformed file
-		// can't loop.
 		let mut has_parent = vec![false; count];
 		for kid in raw_kids.iter().flatten() {
 			has_parent[*kid] = true;
@@ -588,8 +573,6 @@ impl Thread {
 		ranked(map)
 	}
 
-	/// Inclusive time per frame, counting only the outermost call when a frame
-	/// recurses.
 	fn top_total(&self) -> Vec<(String, f64)> {
 		let mut ids: HashMap<String, usize> = HashMap::new();
 		let key: Vec<usize> = (0..self.len())
@@ -768,9 +751,6 @@ impl Thread {
 		sum
 	}
 
-	/// Mixin hooks with how much of their time ran in the original method. A
-	/// fast-path hook (defer, skip, cull...) that only runs the original is
-	/// likely gated off by another mod.
 	fn audit_hooks(&self, min_pct: f64) -> Vec<HookRow> {
 		let mut order: Vec<&(String, String)> = Vec::new();
 		let mut tops: HashMap<&(String, String), Vec<usize>> = HashMap::new();
@@ -829,8 +809,6 @@ impl Thread {
 		rows
 	}
 
-	/// GL calls that should be cheap but carry real time: a stall lands on
-	/// them, so the GPU work around them is heavy.
 	fn gl_anomalies(&self) -> Vec<(String, String, &'static str, f64)> {
 		let mut found: HashMap<(String, String), (f64, &'static str)> = HashMap::new();
 		for at in 0..self.len() {
@@ -906,8 +884,6 @@ fn integrated_gpu(cpu: &str) -> bool {
 		})
 }
 
-/// Loom names a nested plain jar `group_artifact`, with no author. Real mods
-/// such as `entity_model_features` share that shape but carry an author.
 fn is_library(name: &str, authored: bool) -> bool {
 	let parts: Vec<&str> = name.split('_').collect();
 	let snake = !authored
@@ -931,9 +907,6 @@ fn is_library(name: &str, authored: bool) -> bool {
 		|| matches!(name, "java" | "minecraft" | "fabricloader" | "mixinextras")
 }
 
-/// `-X` size flags, `-XX` switches and `-XX` flags with a number or size
-/// value: the rest of the JVM line carries paths, and word values such as
-/// `-XX:OnError=` can carry commands or file names.
 fn jvm_flags(args: &str) -> String {
 	let plain = |text: &str| {
 		!text.is_empty() && text.chars().all(|c| c.is_ascii_alphanumeric() || c == '.')
@@ -1206,8 +1179,6 @@ fn report(id: &str, data: &[u8]) -> Result<String, String> {
 			"java"
 		}
 	));
-	// Sampler mode 1 is allocation, 2 is lock contention: neither measures CPU
-	// time.
 	let sampler = meta.int(15).unwrap_or(0);
 	let not_cpu = sampler != 0;
 	match sampler {
@@ -1327,7 +1298,6 @@ fn report(id: &str, data: &[u8]) -> Result<String, String> {
 		&thread,
 		&thread.top_total()
 	);
-	// The bottleneck, GPU-stall and pass-through checks read CPU time.
 	if not_cpu {
 		return Ok(out);
 	}
@@ -1400,8 +1370,6 @@ fn profile_id(url: &str) -> Option<&str> {
 		.then_some(id)
 }
 
-/// Downloads a spark profiler upload from bytebin and summarises it for the
-/// model.
 pub async fn read(http: &Client, url: &str) -> Result<String, String> {
 	let id = profile_id(url)
 		.ok_or("Give a spark link, such as https://spark.lucko.me/AbCd1234.")?;
@@ -1458,7 +1426,6 @@ fn decode(id: &str, data: Vec<u8>) -> Result<String, String> {
 	} else {
 		data
 	};
-	// SamplerData.metadata (field 1, length-delimited) is always written first.
 	if data.first() != Some(&0x0a) {
 		return Err(BAD.to_owned());
 	}
@@ -1570,7 +1537,6 @@ mod tests {
 		assert_eq!(thread.audit_hooks(1.0).len(), MAX_AUDITED_HOOKS);
 	}
 
-	/// Figures from `spark_analyze.py` on the same profile.
 	#[test]
 	fn oversized_profiles_are_refused() {
 		let fields = [0x08, 0x00].repeat(MAX_FIELDS + 1);

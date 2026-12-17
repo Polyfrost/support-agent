@@ -43,14 +43,6 @@ const NO_CONFIG: &str = "NUL";
 #[cfg(not(windows))]
 const NO_CONFIG: &str = "/dev/null";
 
-/// Shallow clones of public GitHub repos for the code tools. A repo is cloned
-/// on first use and fetched again on use once it's older than `FRESH`; ones
-/// used in the last three days are kept fetched in the background, and ones
-/// unused for two weeks are deleted.
-///
-/// The `.git/support-agent-fetched` stamp marks a checkout as the agent's: only
-/// stamped folders are ever fetched, reset or deleted, and a folder at a repo's
-/// path without it is left alone.
 pub struct Repos {
 	root: PathBuf,
 	http: Client,
@@ -68,8 +60,6 @@ fn valid_part(part: &str) -> bool {
 		})
 }
 
-/// `owner/name`, lowercased so one repo gets one folder whatever case the model
-/// writes.
 pub fn normalize(repo: &str) -> Option<String> {
 	let repo = repo
 		.trim()
@@ -103,14 +93,11 @@ pub fn clip(line: &str) -> String {
 
 struct Output {
 	text: String,
-	/// The output went past `OUTPUT_CAP` and `text` holds only its start.
 	cut: bool
 }
 
 fn git_command(cwd: &Path, args: &[&str]) -> Command {
 	let mut command = Command::new("git");
-	// No credential helper or prompt: only public repos, and the server's own
-	// credentials never leak in.
 	command
 		.args(["-c", "credential.helper=", "-c", "core.askPass="])
 		.args(args)
@@ -203,8 +190,6 @@ async fn git(cwd: &Path, args: &[&str], limit: Duration) -> Result<Output, Strin
 		};
 		let mut out = Vec::new();
 		let mut err = Vec::new();
-		// Reads at most one byte past the cap, then stops git so a huge file or
-		// search never sits in memory whole.
 		let read_out = async {
 			let read = stdout
 				.take(OUTPUT_CAP as u64 + 1)
@@ -342,9 +327,6 @@ async fn check_size(http: &Client, repo: &str) -> Result<(), String> {
 	Ok(())
 }
 
-/// Clones into a fresh folder next to `dir` and moves it into place only
-/// once it's complete and stamped, so a failed clone never leaves a
-/// half-written checkout and never touches anything already at `dir`.
 async fn clone_repo(
 	root: &Path,
 	cloning: &Arc<StdMutex<HashSet<PathBuf>>>,
@@ -353,8 +335,6 @@ async fn clone_repo(
 ) -> Result<(), String> {
 	let parent = dir.parent().unwrap_or(root);
 	fs::create_dir_all(parent).map_err(|error| error.to_string())?;
-	// Repo names can't start with a dot (see `valid_part`), so this never
-	// collides with a checkout.
 	let temp_name = format!(".clone-{}", Uuid::now_v7());
 	let temp = parent.join(&temp_name);
 	let _running = Cloning::new(temp.clone(), cloning.clone());
@@ -427,9 +407,6 @@ impl Repos {
 		Ok(())
 	}
 
-	/// The local checkout of `repo`, cloned or fetched first when needed.
-	/// The guard keeps the warmer from resetting or evicting the checkout
-	/// while the caller reads it.
 	async fn checkout(
 		&self,
 		repo: &str
@@ -580,7 +557,6 @@ impl Repos {
 		to: Option<u64>
 	) -> Result<String, String> {
 		let (dir, _held) = self.checkout(repo).await?;
-		// `git show` reads from the commit, so a path can't reach outside the repo.
 		let from = from.unwrap_or(1).max(1);
 		let to = to
 			.unwrap_or(from + READ_LINES - 1)
@@ -616,14 +592,11 @@ impl Repos {
 		};
 		for owner in owners.flatten() {
 			for entry in fs::read_dir(owner.path()).into_iter().flatten().flatten() {
-				// Checked between repos so shutdown rarely has to kill git.
 				if *shutdown.borrow() {
 					return;
 				}
 				let name = entry.file_name();
 				if name.to_string_lossy().starts_with('.') {
-					// A clone the process died or was cancelled during. Newer ones
-					// may still be running.
 					if name
 						.to_string_lossy()
 						.strip_prefix(".clone-")
@@ -648,7 +621,6 @@ impl Repos {
 				let lock = self.lock(&repo);
 				let _held = lock.lock().await;
 				let git_dir = dir.join(".git");
-				// Only folders a finished clone stamped are ours.
 				if !git_dir.join(FETCHED).is_file() {
 					continue;
 				}

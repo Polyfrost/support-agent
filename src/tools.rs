@@ -6,7 +6,6 @@ const BROKEN_PROMISE: &str = "Only on the daily check (a <wake> that lists only 
 	 it, nothing goes to the player on the daily check.";
 pub const USE_OPUS: &str = "use_opus";
 
-/// Tools the worker runs itself instead of routing to the backend.
 pub const LOCAL_TOOLS: &[&str] = &[
 	"search_code",
 	"find_files",
@@ -76,7 +75,6 @@ fn object(properties: &Value, required: &[&str]) -> Value {
 	})
 }
 
-/// The fields that pick a mod jar, plus `extra`.
 fn jar_fields(extra: &Value) -> Value {
 	let mut fields = json!({
 		"mod": {"type": "string", "description": "A Modrinth project slug or id, or a cdn.modrinth.com or GitHub release download link."},

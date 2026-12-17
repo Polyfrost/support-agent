@@ -44,8 +44,6 @@ impl Scheduler {
 		}
 	}
 
-	/// `wake` is the backend's reason for waking the ticket, such as "audit",
-	/// and is handed to the next turn.
 	pub fn schedule(&self, ticket_id: Uuid, due: Instant, wake: Option<String>) -> bool {
 		if self
 			.only
@@ -135,8 +133,6 @@ impl Scheduler {
 					false
 				}
 			};
-			// A retry hasn't handled this turn's reasons yet, so it keeps them
-			// alongside any a newer event brought. A finished turn's are spent.
 			if retry {
 				add_wake(&mut slot.wake, wake);
 			}

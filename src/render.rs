@@ -91,8 +91,6 @@ fn escape(text: &str) -> String {
 	escaped
 }
 
-/// Escapes `text` and marks it as data from `source`, the same way the backend
-/// marks what it returns.
 pub fn wrap(source: &str, text: &str) -> String {
 	format!(
 		"<untrusted source=\"{source}\">{}{WRAP_CLOSE}",
@@ -100,9 +98,6 @@ pub fn wrap(source: &str, text: &str) -> String {
 	)
 }
 
-/// Backend text as one plain run: drops its untrusted marks and escapes any
-/// tag left, so the text can be cut anywhere and still be marked as a whole
-/// with `slot`. The backend escapes what it marks, so nothing is escaped twice.
 pub fn flatten(text: &str) -> String {
 	let mut out = String::with_capacity(text.len());
 	let mut rest = text;

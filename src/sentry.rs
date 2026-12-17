@@ -107,10 +107,6 @@ pub struct SentryConfig {
 	pub token: Secret
 }
 
-/// Read-only Sentry lookups. Only crash facts go to the model: no user, IP,
-/// request, breadcrumbs, extra data, titles or exception messages, since
-/// free-form text can name other players. Paths and emails left in the rest
-/// are masked.
 pub struct Sentry {
 	http: Client,
 	config: Option<SentryConfig>,
@@ -129,8 +125,6 @@ struct RuleSet {
 	rules: Vec<Rule>
 }
 
-/// Masks the account name in home-folder paths and anything shaped like an
-/// email address.
 fn scrub(text: &str) -> String { mask(&mask_paths(text), true) }
 
 fn scrub_version(text: &str) -> String { mask(&mask_paths(text), false) }
@@ -226,8 +220,6 @@ fn short_version(text: &str) -> String { cut(scrub_version(text)) }
 fn cut(text: String) -> String {
 	if text.chars().count() > VALUE_CHARS {
 		let cut: String = text.chars().take(VALUE_CHARS).collect();
-		// Drops the word the cut split, so a half email or token the backend's
-		// redaction rules can't recognize never reaches the model.
 		let kept = cut.rfind(char::is_whitespace).map_or("", |end| &cut[..end]);
 		format!("{}…", kept.trim_end())
 	} else {
@@ -338,7 +330,6 @@ fn event_lines(event: &Value) -> Vec<String> {
 		.filter_map(|entry| entry.pointer("/data/values").and_then(Value::as_array))
 		.flatten()
 		.collect();
-	// Sentry lists the root cause first; the thrown exception reads better on top.
 	for (at, exception) in exceptions.iter().rev().take(EXCEPTIONS).enumerate() {
 		out.push(format!(
 			"{}{}",
@@ -385,9 +376,6 @@ impl Sentry {
 		}
 	}
 
-	/// The backend's redaction rules, which cover more than `scrub` (IPs,
-	/// tokens, emails next to punctuation). Loaded once; a failed load is
-	/// tried again on the next call.
 	async fn rules(&self) -> Result<&[(Regex, String)], String> {
 		self.rules
 			.get_or_try_init(|| async {
@@ -419,8 +407,6 @@ impl Sentry {
 			})
 	}
 
-	/// Runs `lookup` and redacts what comes back, so nothing reaches the model
-	/// unless the redaction rules are loaded.
 	async fn redacted(
 		&self,
 		lookup: impl Future<Output = Result<String, String>>

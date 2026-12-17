@@ -114,8 +114,6 @@ pub fn parse(text: &str) -> Result<HashMap<String, Persona>, String> {
 		.collect()
 }
 
-/// The persona's past replies to the messages most like `query`, ranked by
-/// shared rare words.
 pub fn similar<'a>(examples: &'a [Example], query: &str) -> Vec<&'a Example> {
 	let stop = words(STOP_WORDS);
 	let wanted: Vec<String> = words(query)
@@ -138,7 +136,6 @@ pub fn similar<'a>(examples: &'a [Example], query: &str) -> Vec<&'a Example> {
 		let shared: f64 = wanted
 			.iter()
 			.filter(|word| example.words.contains(*word))
-			// 1 + keeps a word shared by every example above zero.
 			.map(|word| (1.0 + total / frequency[word.as_str()] as f64).ln())
 			.sum();
 		shared / (10.0 + example.words.len() as f64).sqrt()

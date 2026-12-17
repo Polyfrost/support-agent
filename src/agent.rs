@@ -138,8 +138,6 @@ pub struct Agent {
 	pub backend: Backend,
 	pub anthropic: Anthropic,
 	pub keepalive: KeepAlive,
-	/// Log digests and their raw slices by attachment id, with when each was
-	/// added. Bounded: when full, the oldest goes first.
 	pub digests: Mutex<HashMap<String, CachedDigest>>,
 	pub run_id: Uuid,
 	pub repos: Repos,
@@ -187,9 +185,6 @@ impl Agent {
 
 	pub fn tools(&self) -> &Value { &self.tools }
 
-	/// The persona's own rules and examples, or the default persona's, or the
-	/// built-in style. `query` is the player's latest words, used to pick the
-	/// persona's most similar past replies.
 	pub fn system_blocks(
 		&self,
 		prompt_version: &str,

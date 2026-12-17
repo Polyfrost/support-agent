@@ -48,7 +48,6 @@ const METADATA: [&str; 5] = [
 	"mcmod.info"
 ];
 
-/// Reads a response body, giving up once it passes `cap` bytes.
 pub async fn read_capped(mut response: Response, cap: usize) -> Result<Vec<u8>, String> {
 	if response
 		.content_length()
@@ -70,8 +69,6 @@ pub async fn read_capped(mut response: Response, cap: usize) -> Result<Vec<u8>, 
 	Ok(body)
 }
 
-/// Which jar a tool call means: a Modrinth project resolved to one version, or
-/// a direct link.
 pub struct Source<'a> {
 	pub project: &'a str,
 	pub mc_version: Option<&'a str>,
@@ -79,8 +76,6 @@ pub struct Source<'a> {
 	pub version: Option<&'a str>
 }
 
-/// Third-party mod jars, downloaded on use and deleted two weeks after their
-/// last use. Jars are only ever unzipped and read here, never loaded or run.
 pub struct Mods {
 	http: Client,
 	root: PathBuf,
@@ -123,7 +118,6 @@ fn cache_name(url: &str) -> String {
 	format!("{:016x}-{}", hasher.finish(), tail.trim_end_matches(".jar"))
 }
 
-/// A name `cache_name` or a download in progress could have written.
 fn cache_file(name: &str) -> bool {
 	if let Some(id) = name.strip_suffix(".part") {
 		return Uuid::parse_str(id).is_ok();
@@ -136,7 +130,6 @@ fn cache_file(name: &str) -> bool {
 		})
 }
 
-/// `a.b.C`, `a/b/C` or `a/b/C.class` as the jar path `a/b/C`.
 fn class_path(class: &str) -> Option<String> {
 	let class = class
 		.trim()
@@ -394,7 +387,6 @@ fn read_file(jar: &Path, path: &str, from: usize) -> Result<String, String> {
 			)
 		});
 	};
-	// Minified JSON is one long line that `clip` would cut.
 	let text = if path.ends_with(".json")
 		&& text.lines().any(|line| line.chars().count() > LINE_CHARS)
 	{
@@ -421,7 +413,6 @@ fn read_file(jar: &Path, path: &str, from: usize) -> Result<String, String> {
 	))
 }
 
-/// The class and its inner classes as (file name, bytes).
 fn class_files(jar: &Path, class: &str) -> Result<Vec<(String, Vec<u8>)>, String> {
 	let (mut archive, entries) = open(jar)?;
 	let outer = format!("{class}.class");
@@ -527,8 +518,6 @@ fn access(flags: u16, method: bool) -> String {
 	words.join(" ")
 }
 
-/// Field and method names with their JVM descriptors, read straight from the
-/// class file.
 fn signatures(class: &[u8]) -> Option<String> {
 	let mut reader = Reader { data: class, at: 0 };
 	if reader.u32()? != 0xCAFE_BABE {
@@ -610,8 +599,6 @@ fn signatures(class: &[u8]) -> Option<String> {
 
 impl Mods {
 	pub fn new(http: Client, root: PathBuf, decompiler: Option<PathBuf>) -> Self {
-		// The decompiler runs inside a work folder, so relative paths would
-		// resolve against that folder instead of ours.
 		let absolute = |path: PathBuf| absolute(&path).unwrap_or(path);
 		Self {
 			http,
@@ -727,7 +714,6 @@ impl Mods {
 		Ok((text(file, "url"), label))
 	}
 
-	/// The jar on disk for `source`, downloaded first when it isn't cached.
 	async fn jar(&self, source: &Source<'_>) -> Result<(PathBuf, String), String> {
 		let project = source.project.trim();
 		let (url, label) = if project.starts_with("http") {
@@ -782,9 +768,6 @@ impl Mods {
 		Ok((path, label))
 	}
 
-	/// Marks `root` as the agent's when it's empty. A folder that already held
-	/// something without the mark isn't the agent's, so nothing is ever
-	/// deleted from it.
 	fn claim(&self) {
 		let marker = self.root.join(OWNED);
 		if !marker.is_file()

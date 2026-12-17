@@ -170,7 +170,6 @@ struct Turn<'a> {
 	last_request: Option<(Model, Value, Instant)>,
 	tool_started: Option<Instant>,
 	tool_time: Duration,
-	/// Why the backend woke this ticket, such as "audit" for the daily check.
 	wake: Option<String>
 }
 
@@ -222,8 +221,6 @@ fn kind_of(message: &Value) -> &str {
 		.unwrap_or_default()
 }
 
-/// What the player wrote since our last reply, or their last message if we
-/// spoke last.
 fn latest_player_words(ticket: &Value) -> String {
 	let messages = items(ticket, "messages");
 	let start = messages
@@ -505,8 +502,6 @@ impl Turn<'_> {
 			.iter()
 			.filter(|entry| entry.get("stale").and_then(Value::as_bool) != Some(true))
 			.filter(|entry| {
-				// Macro tags, file requests and statuses other than `resolved` are
-				// only applied by Sonnet; this path can only resolve.
 				["tags", "requests"].iter().all(|key| {
 					entry
 						.pointer(&format!("/actions/{key}"))
@@ -600,8 +595,6 @@ impl Turn<'_> {
 		}
 	}
 
-	/// The log slices in full for the digest, and a raw copy for the model with
-	/// the head and tail cut down so the grep matches between them fit.
 	async fn slices(
 		&self,
 		attachment_id: &str
@@ -641,8 +634,6 @@ impl Turn<'_> {
 		}
 		let tail_from =
 			total.map(|total| total.saturating_sub(TAIL_LINES - 1).max(HEAD_LINES + 1));
-		// The tail is fetched first so noisy greps can't spend the log budget
-		// before it, and written last so trim_middle keeps it.
 		let mut ranges: Vec<(String, Value)> = Vec::new();
 		if let (Some(total), Some(tail_from)) = (total, tail_from) {
 			ranges.push((
@@ -1468,8 +1459,6 @@ fn pick_slices(slices: &[RawSlice], budget: usize) -> String {
 	chosen.into_iter().map(|(_, part)| part).collect()
 }
 
-/// Keeps the start and end of `text` within `limit` characters, since a log's
-/// head and tail carry the versions and the crash.
 fn trim_middle(text: &str, limit: usize) -> String {
 	let count = text.chars().count();
 	if count <= limit {
