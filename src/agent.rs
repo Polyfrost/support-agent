@@ -19,6 +19,7 @@ use crate::{
 	keepalive::KeepAlive,
 	mods::Mods,
 	persona,
+	render::RawSlice,
 	repos::Repos,
 	sentry::Sentry,
 	tools
@@ -38,6 +39,8 @@ pub const CLASSIFY: &str = include_str!("prompts/classify.txt");
 pub const DIGEST: &str = include_str!("prompts/digest.txt");
 pub const MACRO: &str = include_str!("prompts/macro.txt");
 const DEFAULT_PERSONA: &str = "Frost";
+
+pub type CachedDigest = (String, Vec<RawSlice>, Instant);
 const LIBRARY_REFRESH: Duration = Duration::from_mins(15);
 
 fn entries(value: &Value) -> Vec<&Value> {
@@ -137,7 +140,7 @@ pub struct Agent {
 	pub keepalive: KeepAlive,
 	/// Log digests and their raw slices by attachment id, with when each was
 	/// added. Bounded: when full, the oldest goes first.
-	pub digests: Mutex<HashMap<String, (String, String, Instant)>>,
+	pub digests: Mutex<HashMap<String, CachedDigest>>,
 	pub run_id: Uuid,
 	pub repos: Repos,
 	pub http: Client,

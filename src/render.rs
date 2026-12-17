@@ -14,6 +14,14 @@ pub struct Digest {
 	pub raw: String
 }
 
+#[derive(Clone)]
+pub struct RawSlice {
+	pub order: usize,
+	pub rank: usize,
+	pub label: String,
+	pub body: String
+}
+
 pub struct TurnView<'a> {
 	pub ticket: &'a Value,
 	pub history: Option<&'a Value>,

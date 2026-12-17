@@ -11,7 +11,7 @@ use crate::{
 	anthropic::{CallError, Message, Model},
 	backend::{CallFailure, ToolError},
 	mods::Source,
-	render::{self, Digest, TurnView},
+	render::{self, Digest, RawSlice, TurnView},
 	spark,
 	tools::{self, Kind, USE_OPUS}
 };
@@ -43,7 +43,21 @@ const GREPS: [&str; 10] = [
 	"renderer",
 	"vulkan"
 ];
-const RAW_CHARS: usize = 40_000;
+const RAW_LOG_CHARS: usize = 16_000;
+const RAW_TURN_CHARS: usize = 32_000;
+const MIN_SLICE_CHARS: usize = 400;
+const SLICE_RANKS: [&str; 10] = [
+	"exception",
+	"caused by",
+	"suspected mod",
+	"mixin apply",
+	"invalidinjection",
+	"/error]",
+	"entrypoint",
+	"outofmemory",
+	"renderer",
+	"vulkan"
+];
 const DIGEST_CACHE: usize = 200;
 const MACRO_PREVIEW: usize = 600;
 const BUDGET_NOTE: &str =
@@ -587,7 +601,7 @@ impl Turn<'_> {
 	async fn slices(
 		&self,
 		attachment_id: &str
-	) -> Result<Option<(String, String)>, TurnError> {
+	) -> Result<Option<(String, Vec<RawSlice>)>, TurnError> {
 		let fetch = |range: Value| {
 			let mut arguments = json!({ "id": attachment_id, "turn_id": self.turn_id });
 			if let (Some(arguments), Value::Object(range)) =
@@ -608,15 +622,19 @@ impl Turn<'_> {
 				return Ok(None);
 			}
 		};
-		let mut text = format!(
-			"=== lines 1 to {HEAD_LINES} ===\n{}\n",
-			render::flatten(&slice_text(&head))
-		);
+		let head_body = render::flatten(&slice_text(&head));
+		let head_label = format!("lines 1 to {HEAD_LINES}");
+		let mut text = format!("=== {head_label} ===\n{head_body}\n");
+		let mut raw = vec![RawSlice {
+			order: 0,
+			rank: 2,
+			label: head_label,
+			body: head_body
+		}];
 		let total = head.get("total_lines").and_then(Value::as_u64);
 		if total.is_some_and(|total| total <= HEAD_LINES) {
-			return Ok(Some((text.clone(), text)));
+			return Ok(Some((text, raw)));
 		}
-		let head_end = text.len();
 		let tail_from =
 			total.map(|total| total.saturating_sub(TAIL_LINES - 1).max(HEAD_LINES + 1));
 		// The tail is fetched first so noisy greps can't spend the log budget
@@ -653,11 +671,24 @@ impl Turn<'_> {
 				Ok(slice) if withheld(&slice) => return Err(TurnError::HandedOff),
 				Ok(slice) if slice.get("matches").and_then(Value::as_u64) == Some(0) => {}
 				Ok(slice) => {
-					let part = format!(
-						"=== {label} ===\n{}\n",
-						render::flatten(&slice_text(&slice))
-					);
-					if tail_label.as_ref() == Some(&label) {
+					let body = render::flatten(&slice_text(&slice));
+					let part = format!("=== {label} ===\n{body}\n");
+					let is_tail = tail_label.as_ref() == Some(&label);
+					let rank = if is_tail {
+						0
+					} else {
+						SLICE_RANKS
+							.iter()
+							.position(|needle| label.contains(&format!("\"{needle}\"")))
+							.map_or(SLICE_RANKS.len() + 1, |at| if at < 2 { 1 } else { at + 1 })
+					};
+					raw.push(RawSlice {
+						order: if is_tail { usize::MAX } else { raw.len() },
+						rank,
+						label,
+						body
+					});
+					if is_tail {
 						tail = part;
 					} else {
 						text.push_str(&part);
@@ -672,12 +703,6 @@ impl Turn<'_> {
 				}
 			}
 		}
-		let raw = format!(
-			"{}{}{}",
-			trim_middle(&text[..head_end], RAW_CHARS / 4),
-			&text[head_end..],
-			trim_middle(&tail, RAW_CHARS / 4)
-		);
 		text.push_str(&tail);
 		Ok(Some((text, raw)))
 	}
@@ -751,7 +776,7 @@ impl Turn<'_> {
 							}
 							digests.insert(
 								id.clone(),
-								(text, trim_middle(&raw, RAW_CHARS), Instant::now())
+								(text, raw, Instant::now())
 							);
 						}
 					}
@@ -766,13 +791,17 @@ impl Turn<'_> {
 				}
 			}
 		}
+		let budget = RAW_TURN_CHARS
+			.checked_div(logs.len())
+			.unwrap_or(RAW_TURN_CHARS)
+			.min(RAW_LOG_CHARS);
 		Ok(logs
 			.into_iter()
 			.filter_map(|id| {
 				known(&id).map(|(text, raw)| Digest {
 					attachment_id: id,
 					text,
-					raw
+					raw: pick_slices(&raw, budget)
 				})
 			})
 			.collect())
@@ -1390,6 +1419,27 @@ pub async fn run(
 			Disposition::Failed
 		}
 	}
+}
+
+fn pick_slices(slices: &[RawSlice], budget: usize) -> String {
+	let mut ranked: Vec<&RawSlice> = slices.iter().collect();
+	ranked.sort_by_key(|slice| (slice.rank, slice.order));
+	let mut left = budget;
+	let mut chosen: Vec<(usize, String)> = Vec::new();
+	for slice in ranked {
+		let header = format!("=== {} ===\n", slice.label);
+		let room = left
+			.saturating_sub(header.chars().count() + 1)
+			.min(budget / 2);
+		if room < MIN_SLICE_CHARS {
+			continue;
+		}
+		let body = trim_middle(&slice.body, room);
+		left = left.saturating_sub(header.chars().count() + body.chars().count() + 1);
+		chosen.push((slice.order, format!("{header}{body}\n")));
+	}
+	chosen.sort_by_key(|(order, _)| *order);
+	chosen.into_iter().map(|(_, part)| part).collect()
 }
 
 /// Keeps the start and end of `text` within `limit` characters, since a log's
