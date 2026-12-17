@@ -397,9 +397,10 @@ pub fn definitions() -> Value {
 		),
 		tool(
 			"reply",
-			"Send this turn's one public reply to the player. Set macro_id when the \
-			 reply uses a macro and article_id when it answers from an article. A reply \
-			 with a link off the allowlist waits for staff approval.",
+			"Send this turn's one public reply to the player. Call update_ticket with \
+			 your notes in the same response. Set macro_id when the reply uses a macro \
+			 and article_id when it answers from an article. A reply with a link off \
+			 the allowlist waits for staff approval.",
 			object(
 				&json!({
 					"content": {"type": "string", "description": "The reply, at most 4,000 characters."},
@@ -525,8 +526,8 @@ pub fn definitions() -> Value {
 			"File a bug as a GitHub issue in a project's repo. Issues are public: no \
 			 names, IDs, server addresses or chat lines, and quote logs only from the \
 			 redacted text. Write in English and describe the problem without proposing \
-			 a fix. Once it's filed, mark the tracked issue done as bug_filed; a draft \
-			 isn't filed yet.",
+			 a fix. Once it's filed, that problem is done as bug_filed; a draft isn't \
+			 filed yet.",
 			object(
 				&json!({
 					"repo": {"type": "string", "description": "owner/name."},
@@ -544,7 +545,7 @@ pub fn definitions() -> Value {
 						}),
 						&["title", "summary", "steps", "expected", "actual", "versions"]
 					),
-					"key": {"type": "string", "description": "The tracked issue this bug belongs to."}
+					"key": {"type": "string", "description": "The tracked issue key this bug belongs to, if you track issues."}
 				}),
 				&["repo", "fields"]
 			)
@@ -558,7 +559,7 @@ pub fn definitions() -> Value {
 					"issue_id": {"type": "string"},
 					"repo": {"type": "string"},
 					"number": {"type": "integer"},
-					"key": {"type": "string", "description": "The tracked issue this bug belongs to."}
+					"key": {"type": "string", "description": "The tracked issue key this bug belongs to, if you track issues."}
 				}),
 				&[]
 			)

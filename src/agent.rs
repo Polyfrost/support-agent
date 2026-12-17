@@ -25,8 +25,8 @@ use crate::{
 	tools
 };
 
-pub const PROMPT_VERSION: &str = "agent-v4-2026-12-17";
-const PREVIOUS_PROMPT_VERSION: &str = "agent-v3-2026-12-11";
+pub const PROMPT_VERSION: &str = "agent-v5-2026-12-17";
+const PREVIOUS_PROMPT_VERSION: &str = "agent-v4-2026-12-17";
 const SYSTEM: &str = include_str!("prompts/system.txt");
 const PREVIOUS_SYSTEM: &str = include_str!("prompts/system-previous.txt");
 const PROMPTS: [(&str, &str); 2] = [
