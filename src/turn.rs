@@ -1,5 +1,7 @@
 use std::{fmt::Write, sync::Arc, time::Duration};
 
+use futures::future::{join_all, join3};
+
 use chrono::{DateTime, FixedOffset};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -63,6 +65,7 @@ const SLICE_RANKS: [&str; 10] = [
 	"vulkan"
 ];
 const DIGEST_CACHE: usize = 200;
+const SLICE_BATCH: usize = 4;
 const MACRO_PREVIEW: usize = 600;
 const BUDGET_NOTE: &str =
 	"This turn's reading budget is used up. Stop reading and reply with what you have.";
@@ -340,6 +343,239 @@ fn content_text(value: &Value) -> String {
 	}
 }
 
+#[derive(Clone, Copy)]
+struct Lookup<'a> {
+	agent: &'a Agent,
+	key_ref: &'a str,
+	deadline: Instant,
+	ticket_id: Uuid,
+	turn_id: Uuid
+}
+
+impl Lookup<'_> {
+	async fn haiku(
+		self,
+		system: &str,
+		user: String,
+		max_tokens: u32
+	) -> Result<(String, u64), TurnError> {
+		let body = json!({
+			"model": Model::Haiku.id(),
+			"max_tokens": max_tokens,
+			"thinking": { "type": "disabled" },
+			"output_config": { "effort": "low" },
+			"system": [{ "type": "text", "text": system.trim_end() }],
+			"messages": [{ "role": "user", "content": user }]
+		});
+		let message = match self
+			.agent
+			.anthropic
+			.create(self.key_ref, &body, self.deadline)
+			.await
+		{
+			Ok(message) => message,
+			Err(CallError::Balance) => return Err(TurnError::Balance),
+			Err(error) => return Err(TurnError::Failed(error.to_string()))
+		};
+		self.agent
+			.report_usage(
+				Some(self.turn_id),
+				Model::Haiku,
+				&message.usage,
+				self.key_ref
+			)
+			.await;
+		let tokens = message.usage.prompt();
+		if message.refused() {
+			tracing::warn!(
+				ticket = %self.ticket_id,
+				reason = %message.refusal_reason(),
+				"Haiku refused"
+			);
+			return Ok((String::new(), tokens));
+		}
+		Ok((message.text(), tokens))
+	}
+
+	async fn slices(
+		self,
+		attachment_id: &str
+	) -> Result<Option<(String, Vec<RawSlice>)>, TurnError> {
+		let fetch = |range: Value| {
+			let mut arguments = json!({ "id": attachment_id, "turn_id": self.turn_id });
+			if let (Some(arguments), Value::Object(range)) =
+				(arguments.as_object_mut(), range)
+			{
+				arguments.extend(range);
+			}
+			self.agent.backend.call(ATTACHMENT_TEXT, arguments)
+		};
+		let head = match fetch(json!({ "from": 1, "to": HEAD_LINES })).await {
+			Ok(head) if withheld(&head) => return Err(TurnError::HandedOff),
+			Ok(head) => head,
+			Err(CallFailure::Tool(error)) if ends_turn(&error) => {
+				return Err(TurnError::Stale);
+			}
+			Err(error) => {
+				tracing::info!(attachment = attachment_id, %error, "skipping a log digest");
+				return Ok(None);
+			}
+		};
+		let head_body = render::flatten(&slice_text(&head));
+		let head_label = format!("lines 1 to {HEAD_LINES}");
+		let mut text = format!("=== {head_label} ===\n{head_body}\n");
+		let mut raw = vec![RawSlice {
+			order: 0,
+			rank: 2,
+			label: head_label,
+			body: head_body
+		}];
+		let total = head.get("total_lines").and_then(Value::as_u64);
+		if total.is_some_and(|total| total <= HEAD_LINES) {
+			return Ok(Some((text, raw)));
+		}
+		let tail_from =
+			total.map(|total| total.saturating_sub(TAIL_LINES - 1).max(HEAD_LINES + 1));
+		let mut ranges: Vec<(String, Value)> = Vec::new();
+		if let (Some(total), Some(tail_from)) = (total, tail_from) {
+			ranges.push((
+				format!("lines {tail_from} to {total}"),
+				json!({ "from": tail_from, "to": total })
+			));
+		}
+		let tail_label = ranges.first().map(|(label, _)| label.clone());
+		ranges.extend(GREPS.iter().map(|needle| {
+			let mut range = json!({ "from": HEAD_LINES + 1, "grep": needle });
+			if let Some(tail_from) = tail_from {
+				range["to"] = json!(tail_from - 1);
+			}
+			(format!("lines containing \"{needle}\""), range)
+		}));
+		let bytes_left =
+			|slice: &Value| slice.get("log_bytes_left").and_then(Value::as_u64);
+		let floor = bytes_left(&head).map(|left| left / 2);
+		let mut left = bytes_left(&head);
+		let mut tail = String::new();
+		'batches: for batch in ranges.chunks(SLICE_BATCH) {
+			if left.zip(floor).is_some_and(|(left, floor)| left < floor) {
+				break;
+			}
+			let results =
+				join_all(batch.iter().map(|(_, range)| fetch(range.clone()))).await;
+			for ((label, _), result) in batch.iter().zip(results) {
+				if let Ok(slice) = &result
+					&& let Some(now) = bytes_left(slice)
+				{
+					left = Some(left.map_or(now, |was| was.min(now)));
+				}
+				match result {
+					Ok(slice) if withheld(&slice) => return Err(TurnError::HandedOff),
+					Ok(slice)
+						if slice.get("matches").and_then(Value::as_u64) == Some(0) => {}
+					Ok(slice) => {
+						let body = render::flatten(&slice_text(&slice));
+						let part = format!("=== {label} ===\n{body}\n");
+						let is_tail = tail_label.as_ref() == Some(label);
+						let rank = if is_tail {
+							0
+						} else {
+							SLICE_RANKS
+								.iter()
+								.position(|needle| {
+									label.contains(&format!("\"{needle}\""))
+								})
+								.map_or(SLICE_RANKS.len() + 1, |at| {
+									if at < 2 { 1 } else { at + 1 }
+								})
+						};
+						raw.push(RawSlice {
+							order: if is_tail { usize::MAX } else { raw.len() },
+							rank,
+							label: label.clone(),
+							body
+						});
+						if is_tail {
+							tail = part;
+						} else {
+							text.push_str(&part);
+						}
+					}
+					Err(CallFailure::Tool(error)) if ends_turn(&error) => {
+						return Err(TurnError::Stale);
+					}
+					Err(CallFailure::Tool(error)) if error.is(429, "budget") => {
+						break 'batches;
+					}
+					Err(error) => {
+						tracing::info!(attachment = attachment_id, %error, "a log slice failed");
+					}
+				}
+			}
+		}
+		text.push_str(&tail);
+		Ok(Some((text, raw)))
+	}
+
+	async fn digest(self, id: &str) -> Result<u64, TurnError> {
+		let Some((slices, raw)) = self.slices(id).await? else {
+			return Ok(0);
+		};
+		let parts = join_all(chunks(&slices, DIGEST_CHUNK).into_iter().map(|chunk| {
+			let user = format!(
+				"<log file=\"{id}\">\n{}\n</log>",
+				render::slot("log", &chunk)
+			);
+			self.haiku(DIGEST, user, 4_000)
+		}))
+		.await;
+		let mut tokens = 0;
+		let mut texts = Vec::with_capacity(parts.len());
+		for part in parts {
+			let (text, used) = part?;
+			tokens += used;
+			texts.push(text);
+		}
+		let digest = texts.join("\n").trim().to_owned();
+		if digest.is_empty() {
+			return Ok(tokens);
+		}
+		let screened = self
+			.agent
+			.backend
+			.call(
+				"screen_support_agent_digest",
+				json!({
+					"id": self.ticket_id,
+					"body": { "text": digest, "attachment_id": id }
+				})
+			)
+			.await;
+		match screened {
+			Ok(result) if result.get("clean").and_then(Value::as_bool) == Some(true) => {
+				let text = render::text(&result, "digest");
+				if let Ok(mut digests) = self.agent.digests.lock() {
+					if digests.len() >= DIGEST_CACHE
+						&& let Some(oldest) = digests
+							.iter()
+							.min_by_key(|(_, (_, _, added))| *added)
+							.map(|(id, _)| id.clone())
+					{
+						digests.remove(&oldest);
+					}
+					digests.insert(id.to_owned(), (text, raw, Instant::now()));
+				}
+				Ok(tokens)
+			}
+			Ok(_) => Err(TurnError::HandedOff),
+			Err(CallFailure::Tool(error)) if error.is(503, "screening_unavailable") => {
+				tracing::info!(attachment = %id, "screening isn't answering, leaving out this log's digest");
+				Ok(tokens)
+			}
+			Err(failure) => Err(read_failure(failure))
+		}
+	}
+}
+
 impl Turn<'_> {
 	fn haiku(&self) -> bool { self.models.contains(&Model::Haiku) }
 
@@ -383,25 +619,30 @@ impl Turn<'_> {
 		}
 	}
 
+	fn lookup(&self) -> Lookup<'_> {
+		Lookup {
+			agent: self.agent,
+			key_ref: &self.key_ref,
+			deadline: self.deadline,
+			ticket_id: self.ticket_id,
+			turn_id: self.turn_id
+		}
+	}
+
+	fn count_haiku(&mut self, tokens: u64) {
+		self.used_tokens += tokens;
+		self.highest = self.highest.max(Some(Model::Haiku));
+	}
+
 	async fn haiku_text(
 		&mut self,
 		system: &str,
 		user: String,
 		max_tokens: u32
 	) -> Result<String, TurnError> {
-		let body = json!({
-			"model": Model::Haiku.id(),
-			"max_tokens": max_tokens,
-			"thinking": { "type": "disabled" },
-			"output_config": { "effort": "low" },
-			"system": [{ "type": "text", "text": system.trim_end() }],
-			"messages": [{ "role": "user", "content": user }]
-		});
-		match self.model(Model::Haiku, &body).await {
-			Ok(message) => Ok(message.text()),
-			Err(TurnError::Refused(_)) => Ok(String::new()),
-			Err(error) => Err(error)
-		}
+		let (text, tokens) = self.lookup().haiku(system, user, max_tokens).await?;
+		self.count_haiku(tokens);
+		Ok(text)
 	}
 
 	async fn read(&self, tool: &str, arguments: Value) -> Result<Value, TurnError> {
@@ -611,113 +852,6 @@ impl Turn<'_> {
 		}
 	}
 
-	async fn slices(
-		&self,
-		attachment_id: &str
-	) -> Result<Option<(String, Vec<RawSlice>)>, TurnError> {
-		let fetch = |range: Value| {
-			let mut arguments = json!({ "id": attachment_id, "turn_id": self.turn_id });
-			if let (Some(arguments), Value::Object(range)) =
-				(arguments.as_object_mut(), range)
-			{
-				arguments.extend(range);
-			}
-			self.agent.backend.call(ATTACHMENT_TEXT, arguments)
-		};
-		let head = match fetch(json!({ "from": 1, "to": HEAD_LINES })).await {
-			Ok(head) if withheld(&head) => return Err(TurnError::HandedOff),
-			Ok(head) => head,
-			Err(CallFailure::Tool(error)) if ends_turn(&error) => {
-				return Err(TurnError::Stale);
-			}
-			Err(error) => {
-				tracing::info!(attachment = attachment_id, %error, "skipping a log digest");
-				return Ok(None);
-			}
-		};
-		let head_body = render::flatten(&slice_text(&head));
-		let head_label = format!("lines 1 to {HEAD_LINES}");
-		let mut text = format!("=== {head_label} ===\n{head_body}\n");
-		let mut raw = vec![RawSlice {
-			order: 0,
-			rank: 2,
-			label: head_label,
-			body: head_body
-		}];
-		let total = head.get("total_lines").and_then(Value::as_u64);
-		if total.is_some_and(|total| total <= HEAD_LINES) {
-			return Ok(Some((text, raw)));
-		}
-		let tail_from =
-			total.map(|total| total.saturating_sub(TAIL_LINES - 1).max(HEAD_LINES + 1));
-		let mut ranges: Vec<(String, Value)> = Vec::new();
-		if let (Some(total), Some(tail_from)) = (total, tail_from) {
-			ranges.push((
-				format!("lines {tail_from} to {total}"),
-				json!({ "from": tail_from, "to": total })
-			));
-		}
-		let tail_label = ranges.first().map(|(label, _)| label.clone());
-		ranges.extend(GREPS.iter().map(|needle| {
-			let mut range = json!({ "from": HEAD_LINES + 1, "grep": needle });
-			if let Some(tail_from) = tail_from {
-				range["to"] = json!(tail_from - 1);
-			}
-			(format!("lines containing \"{needle}\""), range)
-		}));
-		let bytes_left =
-			|slice: &Value| slice.get("log_bytes_left").and_then(Value::as_u64);
-		let floor = bytes_left(&head).map(|left| left / 2);
-		let mut left = bytes_left(&head);
-		let mut tail = String::new();
-		for (label, range) in ranges {
-			if left.zip(floor).is_some_and(|(left, floor)| left < floor) {
-				break;
-			}
-			let result = fetch(range).await;
-			if let Ok(slice) = &result {
-				left = bytes_left(slice).or(left);
-			}
-			match result {
-				Ok(slice) if withheld(&slice) => return Err(TurnError::HandedOff),
-				Ok(slice) if slice.get("matches").and_then(Value::as_u64) == Some(0) => {}
-				Ok(slice) => {
-					let body = render::flatten(&slice_text(&slice));
-					let part = format!("=== {label} ===\n{body}\n");
-					let is_tail = tail_label.as_ref() == Some(&label);
-					let rank = if is_tail {
-						0
-					} else {
-						SLICE_RANKS
-							.iter()
-							.position(|needle| label.contains(&format!("\"{needle}\"")))
-							.map_or(SLICE_RANKS.len() + 1, |at| if at < 2 { 1 } else { at + 1 })
-					};
-					raw.push(RawSlice {
-						order: if is_tail { usize::MAX } else { raw.len() },
-						rank,
-						label,
-						body
-					});
-					if is_tail {
-						tail = part;
-					} else {
-						text.push_str(&part);
-					}
-				}
-				Err(CallFailure::Tool(error)) if ends_turn(&error) => {
-					return Err(TurnError::Stale);
-				}
-				Err(CallFailure::Tool(error)) if error.is(429, "budget") => break,
-				Err(error) => {
-					tracing::info!(attachment = attachment_id, %error, "a log slice failed");
-				}
-			}
-		}
-		text.push_str(&tail);
-		Ok(Some((text, raw)))
-	}
-
 	async fn digest_logs(&mut self, ticket: &Value) -> Result<Vec<Digest>, TurnError> {
 		let logs: Vec<String> = items(ticket, "attachments")
 			.iter()
@@ -744,62 +878,23 @@ impl Turn<'_> {
 			&& self.haiku()
 			&& self.agent.backend.has_tool(ATTACHMENT_TEXT).await
 		{
-			for id in fresh {
-				let Some((slices, raw)) = self.slices(&id).await? else {
-					continue;
-				};
-				let mut parts = Vec::new();
-				for chunk in chunks(&slices, DIGEST_CHUNK) {
-					let user = format!(
-						"<log file=\"{id}\">\n{}\n</log>",
-						render::slot("log", &chunk)
-					);
-					parts.push(self.haiku_text(DIGEST, user, 4_000).await?);
-				}
-				let digest = parts.join("\n").trim().to_owned();
-				if digest.is_empty() {
-					continue;
-				}
-				let screened = self
-					.agent
-					.backend
-					.call(
-						"screen_support_agent_digest",
-						json!({
-							"id": self.ticket_id,
-							"body": { "text": digest, "attachment_id": id }
-						})
-					)
-					.await;
-				match screened {
-					Ok(result)
-						if result.get("clean").and_then(Value::as_bool) == Some(true) =>
-					{
-						let text = render::text(&result, "digest");
-						if let Ok(mut digests) = self.agent.digests.lock() {
-							if digests.len() >= DIGEST_CACHE
-								&& let Some(oldest) = digests
-									.iter()
-									.min_by_key(|(_, (_, _, added))| *added)
-									.map(|(id, _)| id.clone())
-							{
-								digests.remove(&oldest);
-							}
-							digests.insert(
-								id.clone(),
-								(text, raw, Instant::now())
-							);
-						}
+			let lookup = self.lookup();
+			let done = join_all(fresh.iter().map(|id| lookup.digest(id))).await;
+			let mut failure = None;
+			let mut tokens = 0;
+			for result in done {
+				match result {
+					Ok(used) => tokens += used,
+					Err(error) => {
+						failure.get_or_insert(error);
 					}
-					Ok(_) => return Err(TurnError::HandedOff),
-					Err(CallFailure::Tool(error))
-						if error.is(503, "screening_unavailable") =>
-					{
-						tracing::info!(attachment = %id, "screening isn't answering, leaving out the log digests");
-						break;
-					}
-					Err(failure) => return Err(read_failure(failure))
 				}
+			}
+			if tokens > 0 {
+				self.count_haiku(tokens);
+			}
+			if let Some(error) = failure {
+				return Err(error);
 			}
 		}
 		let budget = RAW_TURN_CHARS
@@ -1159,23 +1254,23 @@ impl Turn<'_> {
 	}
 
 	async fn attempt(&mut self) -> Result<Outcome, TurnError> {
-		let mut ticket = self
-			.read("get_support_agent_ticket", json!({ "id": self.ticket_id }))
-			.await?;
+		let (ticket, history, incidents) = join3(
+			Box::pin(self.read("get_support_agent_ticket", json!({ "id": self.ticket_id }))),
+			Box::pin(self.optional(
+				"support_agent_contact_history",
+				json!({ "ticket_id": self.ticket_id })
+			)),
+			Box::pin(self.optional("support_agent_incidents", json!({ "status": "active" })))
+		)
+		.await;
+		let mut ticket = ticket?;
+		let history = history?;
+		let incidents = incidents?;
 		if let Some(wake) = self.wake.clone()
 			&& let Some(fields) = ticket.as_object_mut()
 		{
 			fields.insert("wake".to_owned(), Value::String(wake));
 		}
-		let history = self
-			.optional(
-				"support_agent_contact_history",
-				json!({ "ticket_id": self.ticket_id })
-			)
-			.await?;
-		let incidents = self
-			.optional("support_agent_incidents", json!({ "status": "active" }))
-			.await?;
 		if let Some(outcome) = self.acknowledge(&ticket).await? {
 			return Ok(outcome);
 		}
