@@ -116,7 +116,7 @@ The dataset has one ticket per line:
 
 ## Sentry
 
-`search_sentry` searches the organization's issues from the last 30 days and `read_sentry_issue` reads an issue's latest event. Only crash facts reach the model: the exception, in-app frames, version-style tags and first and last release. User, IP, request, breadcrumbs and extra data are dropped, and home-folder names and email addresses are masked.
+`search_sentry` searches the organization's issues from the last 30 days and `read_sentry_issue` reads an issue's latest event. Only crash facts reach the model: the exception, in-app frames, version-style tags and first and last release. User, IP, request, breadcrumbs and extra data are dropped, and home-folder names, email addresses, player names, IP addresses, UUIDs, server addresses and tokens or keys are masked.
 
 ## Mod jars
 

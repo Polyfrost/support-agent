@@ -1,7 +1,7 @@
-use std::time::Duration;
+use std::{borrow::Cow, sync::LazyLock, time::Duration};
 
 use futures::future::join_all;
-use regex::{NoExpand, Regex};
+use regex::{Captures, NoExpand, Regex};
 use reqwest::{Client, StatusCode, header};
 use serde::Deserialize;
 use serde_json::Value;
@@ -39,6 +39,67 @@ const SAFE_TAGS: [&str; 20] = [
 	"renderer"
 ];
 
+const VERSION_TAGS: [&str; 6] = [
+	"release",
+	"dist",
+	"runtime",
+	"os.version",
+	"java.version",
+	"minecraft.version"
+];
+const CODE_ROOTS: [&str; 14] = [
+	"java", "javax", "jdk", "sun", "kotlin", "kotlinx", "net", "org", "com", "io", "dev",
+	"me", "gg", "de"
+];
+const TLDS: &str = "com|net|org|io|gg|me|co|uk|de|fr|us|ru|pl|br|tr|es|nl|eu|xyz|dev|club|fun|pro|\
+                    info|online|live|cc|tv|ca|au|it|cz|sk|ro|hu|at|ch|be|se|no|dk|fi|pt|jp|cn|kr|\
+                    in|id|vn|ph|my|sg|nz|mx|ar|cl|lt|lv|ee|ua|by|kz|host|site|space|world|network|\
+                    games|top|ovh|lol|wtf|biz|gay|land|zone";
+
+static UUID: LazyLock<Regex> = LazyLock::new(|| {
+	Regex::new(
+		r"(?i)\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b|\b[0-9a-f]{32}\b"
+	)
+	.expect("the UUID pattern compiles")
+});
+static JWT: LazyLock<Regex> = LazyLock::new(|| {
+	Regex::new(r"\beyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}")
+		.expect("the JWT pattern compiles")
+});
+static SECRET: LazyLock<Regex> = LazyLock::new(|| {
+	Regex::new(
+		r#"(?i)\b(access[_-]?token|refresh[_-]?token|token|api[_-]?key|key|secret|password|passwd|session(?:[_-]?id)?|auth(?:orization)?)(\s*[=:]\s*["']?)([^\s"',;&)]{4,})|\b(bearer\s+)([^\s"',;&)]{4,})"#
+	)
+	.expect("the secret pattern compiles")
+});
+static OPAQUE: LazyLock<Regex> = LazyLock::new(|| {
+	Regex::new(r"[A-Za-z0-9+_-]{32,}={0,2}").expect("the opaque pattern compiles")
+});
+static IPV4: LazyLock<Regex> = LazyLock::new(|| {
+	Regex::new(
+		r"\b(?:25[0-5]|2[0-4]\d|1?\d?\d)(?:\.(?:25[0-5]|2[0-4]\d|1?\d?\d)){3}\b(?::\d{1,5})?"
+	)
+	.expect("the IPv4 pattern compiles")
+});
+static IPV6: LazyLock<Regex> = LazyLock::new(|| {
+	Regex::new(
+		r"(?i)(^|[^0-9a-z:.])((?:[0-9a-f]{1,4}:){7}[0-9a-f]{1,4}|(?:[0-9a-f]{1,4}:){1,7}:(?:[0-9a-f]{1,4}(?::[0-9a-f]{1,4}){0,6})?|::[0-9a-f]{1,4}(?::[0-9a-f]{1,4}){0,6})"
+	)
+	.expect("the IPv6 pattern compiles")
+});
+static HOST: LazyLock<Regex> = LazyLock::new(|| {
+	Regex::new(&format!(
+		r"(?i)\b((?:[a-z0-9](?:[a-z0-9-]{{0,61}}[a-z0-9])?\.)+(?:{TLDS}))\b(?::\d{{1,5}})?"
+	))
+	.expect("the host pattern compiles")
+});
+static PLAYER: LazyLock<Regex> = LazyLock::new(|| {
+	Regex::new(
+		r#"(?i)\b(player|username|user|name|nick(?:name)?|profile|account|uuid)(\s*[=:]\s*["']?|\s+)([A-Za-z0-9_]{3,16})\b"#
+	)
+	.expect("the player pattern compiles")
+});
+
 #[derive(Debug)]
 pub struct SentryConfig {
 	pub url: String,
@@ -70,7 +131,57 @@ struct RuleSet {
 
 /// Masks the account name in home-folder paths and anything shaped like an
 /// email address.
-fn scrub(text: &str) -> String {
+fn scrub(text: &str) -> String { mask(&mask_paths(text), true) }
+
+fn scrub_version(text: &str) -> String { mask(&mask_paths(text), false) }
+
+fn mask(text: &str, ips: bool) -> String {
+	let text = UUID.replace_all(text, "<uuid>");
+	let text = JWT.replace_all(&text, "<token>");
+	let text = SECRET.replace_all(&text, |caps: &Captures<'_>| {
+		if let Some(bearer) = caps.get(4) {
+			format!("{}<token>", bearer.as_str())
+		} else {
+			format!("{}{}<token>", &caps[1], &caps[2])
+		}
+	});
+	let text = OPAQUE.replace_all(&text, |caps: &Captures<'_>| {
+		let found = &caps[0];
+		if found.chars().any(|c| c.is_ascii_digit())
+			&& found.chars().any(|c| c.is_ascii_alphabetic())
+		{
+			"<token>".to_owned()
+		} else {
+			found.to_owned()
+		}
+	});
+	let text = if ips {
+		let text = IPV4.replace_all(&text, "<ip>").into_owned();
+		IPV6.replace_all(&text, "${1}<ip>").into_owned()
+	} else {
+		text.into_owned()
+	};
+	let text = HOST.replace_all(&text, |caps: &Captures<'_>| {
+		let host = &caps[1];
+		let first = host.split('.').next().unwrap_or_default().to_ascii_lowercase();
+		if CODE_ROOTS.contains(&first.as_str()) {
+			caps[0].to_owned()
+		} else {
+			"<server>".to_owned()
+		}
+	});
+	let text: Cow<'_, str> = PLAYER.replace_all(&text, |caps: &Captures<'_>| {
+		let spaced = caps[2].trim().is_empty();
+		if spaced && !caps[1].eq_ignore_ascii_case("player") {
+			caps[0].to_owned()
+		} else {
+			format!("{}{}<player>", &caps[1], &caps[2])
+		}
+	});
+	text.into_owned()
+}
+
+fn mask_paths(text: &str) -> String {
 	let mut out = String::with_capacity(text.len());
 	let lower = text.to_ascii_lowercase();
 	let mut at = 0;
@@ -108,8 +219,11 @@ fn scrub(text: &str) -> String {
 		.join(" ")
 }
 
-fn short(text: &str) -> String {
-	let text = scrub(text);
+fn short(text: &str) -> String { cut(scrub(text)) }
+
+fn short_version(text: &str) -> String { cut(scrub_version(text)) }
+
+fn cut(text: String) -> String {
 	if text.chars().count() > VALUE_CHARS {
 		let cut: String = text.chars().take(VALUE_CHARS).collect();
 		// Drops the word the cut split, so a half email or token the backend's
@@ -155,7 +269,7 @@ fn release(issue: &Value, key: &str) -> String {
 	if version.is_empty() {
 		"unknown".to_owned()
 	} else {
-		short(version)
+		short_version(version)
 	}
 }
 
@@ -243,7 +357,17 @@ fn event_lines(event: &Value) -> Vec<String> {
 		.flatten()
 		.filter(|tag| tag_allowed(text(tag, "/key")))
 		.take(TAGS)
-		.map(|tag| format!("{}={}", text(tag, "/key"), short(text(tag, "/value"))))
+		.map(|tag| {
+			let key = text(tag, "/key");
+			let value = if VERSION_TAGS.contains(&key.to_lowercase().as_str())
+				|| key.to_lowercase().ends_with(".version")
+			{
+				short_version(text(tag, "/value"))
+			} else {
+				short(text(tag, "/value"))
+			};
+			format!("{key}={value}")
+		})
 		.collect();
 	if !tags.is_empty() {
 		out.push(format!("tags: {}", tags.join(", ")));
