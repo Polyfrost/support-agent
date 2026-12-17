@@ -1,5 +1,6 @@
 use std::{
-	collections::HashMap,
+	cmp::Reverse,
+	collections::{HashMap, HashSet},
 	fs,
 	path::{Path, PathBuf},
 	process::Stdio,
@@ -12,7 +13,8 @@ use serde_json::Value;
 use tokio::{
 	io::AsyncReadExt,
 	process::Command,
-	sync::{Mutex, OwnedMutexGuard, watch},
+	sync::{Mutex, OwnedMutexGuard, Semaphore, watch},
+	task,
 	time::{sleep, timeout}
 };
 use uuid::Uuid;
@@ -34,6 +36,8 @@ const READ_LINES: u64 = 500;
 const FIND_FILES: usize = 200;
 const OUTPUT_CAP: usize = 4 * 1024 * 1024;
 const ERROR_CAP: u64 = 16 * 1024;
+const MAX_CLONES: usize = 2;
+const MAX_CACHE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
 /// Shallow clones of public GitHub repos for the code tools. A repo is cloned
 /// on first use and fetched again on use once it's older than `FRESH`; ones
@@ -46,7 +50,9 @@ const ERROR_CAP: u64 = 16 * 1024;
 pub struct Repos {
 	root: PathBuf,
 	http: Client,
-	locks: StdMutex<HashMap<String, Arc<Mutex<()>>>>
+	locks: StdMutex<HashMap<String, Arc<Mutex<()>>>>,
+	clones: Arc<Semaphore>,
+	cloning: Arc<StdMutex<HashSet<PathBuf>>>
 }
 
 fn valid_part(part: &str) -> bool {
@@ -158,12 +164,165 @@ async fn git(cwd: &Path, args: &[&str], limit: Duration) -> Result<Output, Strin
 	})
 }
 
+fn dir_size(dir: &Path) -> u64 {
+	let mut total = 0;
+	let mut pending = vec![dir.to_path_buf()];
+	while let Some(next) = pending.pop() {
+		for entry in fs::read_dir(&next).into_iter().flatten().flatten() {
+			let Ok(meta) = entry.path().symlink_metadata() else {
+				continue;
+			};
+			if meta.is_dir() {
+				pending.push(entry.path());
+			} else {
+				total += meta.len();
+			}
+		}
+	}
+	total
+}
+
+struct Cached {
+	repo: String,
+	dir: PathBuf,
+	used: Option<Duration>,
+	bytes: u64
+}
+
+fn cached(root: &Path) -> Vec<Cached> {
+	let mut found = Vec::new();
+	for owner in fs::read_dir(root).into_iter().flatten().flatten() {
+		for entry in fs::read_dir(owner.path()).into_iter().flatten().flatten() {
+			let dir = entry.path();
+			let git_dir = dir.join(".git");
+			if entry.file_name().to_string_lossy().starts_with('.')
+				|| !git_dir.join(FETCHED).is_file()
+			{
+				continue;
+			}
+			found.push(Cached {
+				repo: format!(
+					"{}/{}",
+					owner.file_name().to_string_lossy(),
+					entry.file_name().to_string_lossy()
+				),
+				used: age(&git_dir.join(USED)),
+				bytes: dir_size(&dir),
+				dir
+			});
+		}
+	}
+	found
+}
+
+struct Cloning {
+	temp: PathBuf,
+	cloning: Arc<StdMutex<HashSet<PathBuf>>>
+}
+
+impl Cloning {
+	fn new(temp: PathBuf, cloning: Arc<StdMutex<HashSet<PathBuf>>>) -> Self {
+		if let Ok(mut running) = cloning.lock() {
+			running.insert(temp.clone());
+		}
+		Self { temp, cloning }
+	}
+}
+
+impl Drop for Cloning {
+	fn drop(&mut self) {
+		if let Ok(mut running) = self.cloning.lock() {
+			running.remove(&self.temp);
+		}
+	}
+}
+
+async fn check_size(http: &Client, repo: &str) -> Result<(), String> {
+	let response = http
+		.get(format!("https://api.github.com/repos/{repo}"))
+		.header(header::USER_AGENT, USER_AGENT)
+		.header(header::ACCEPT, "application/vnd.github+json")
+		.timeout(GIT_LIMIT)
+		.send()
+		.await
+		.map_err(|error| format!("couldn't reach GitHub: {}", error.without_url()))?;
+	if response.status() == StatusCode::NOT_FOUND {
+		return Err(format!("{repo} is private or doesn't exist"));
+	}
+	let size = response
+		.error_for_status()
+		.map_err(|error| format!("couldn't look up {repo}: {}", error.without_url()))?
+		.json::<Value>()
+		.await
+		.ok()
+		.and_then(|info| info.get("size")?.as_u64())
+		.ok_or_else(|| format!("couldn't look up {repo}'s size"))?;
+	if size > MAX_REPO_KB {
+		return Err(format!("{repo} is too big to clone ({} MB)", size / 1024));
+	}
+	Ok(())
+}
+
+/// Clones into a fresh folder next to `dir` and moves it into place only
+/// once it's complete and stamped, so a failed clone never leaves a
+/// half-written checkout and never touches anything already at `dir`.
+async fn clone_repo(
+	root: &Path,
+	cloning: &Arc<StdMutex<HashSet<PathBuf>>>,
+	repo: &str,
+	dir: &Path
+) -> Result<(), String> {
+	let parent = dir.parent().unwrap_or(root);
+	fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+	// Repo names can't start with a dot (see `valid_part`), so this never
+	// collides with a checkout.
+	let temp_name = format!(".clone-{}", Uuid::now_v7());
+	let temp = parent.join(&temp_name);
+	let _running = Cloning::new(temp.clone(), cloning.clone());
+	let url = format!("https://github.com/{repo}.git");
+	let cloned = async {
+		git(
+			parent,
+			&[
+				"clone",
+				"--depth",
+				"1",
+				"--single-branch",
+				"--no-tags",
+				"-q",
+				&url,
+				&temp_name
+			],
+			CLONE_LIMIT
+		)
+		.await?;
+		fs::write(temp.join(".git").join(FETCHED), [])
+			.and_then(|()| fs::rename(&temp, dir))
+			.map_err(|error| error.to_string())
+	}
+	.await;
+	if let Err(error) = cloned {
+		if temp.exists()
+			&& let Err(error) = fs::remove_dir_all(&temp)
+		{
+			tracing::warn!(dir = %temp.display(), %error, "couldn't remove a failed clone");
+		}
+		tracing::info!(repo, %error, "couldn't clone a repo");
+		return Err(format!(
+			"couldn't clone {repo}: it's private, doesn't exist or is too big"
+		));
+	}
+	Ok(())
+}
+
 impl Repos {
 	pub fn new(root: PathBuf, http: Client) -> Self {
 		Self {
 			root,
 			http,
-			locks: StdMutex::default()
+			locks: StdMutex::default(),
+			clones: Arc::new(Semaphore::new(MAX_CLONES)),
+			cloning: Arc::default()
 		}
 	}
 
@@ -174,14 +333,14 @@ impl Repos {
 		)
 	}
 
-	async fn refresh(&self, dir: &Path) -> Result<(), String> {
+	async fn refresh(&self, dir: &Path, limit: Duration) -> Result<(), String> {
 		for lock in ["index.lock", "shallow.lock"] {
 			let _ = fs::remove_file(dir.join(".git").join(lock));
 		}
 		git(
 			dir,
 			&["fetch", "--depth", "1", "--no-tags", "origin", "HEAD"],
-			CLONE_LIMIT
+			limit
 		)
 		.await?;
 		git(dir, &["reset", "--hard", "-q", "FETCH_HEAD"], GIT_LIMIT).await?;
@@ -198,97 +357,84 @@ impl Repos {
 	) -> Result<(PathBuf, OwnedMutexGuard<()>), String> {
 		let repo = normalize(repo)
 			.ok_or("repo must be owner/name, such as Polyfrost/OneConfig")?;
-		let held = self.lock(&repo).lock_owned().await;
 		let dir = self.root.join(&repo);
 		let marker = dir.join(".git").join(FETCHED);
-		if marker.is_file() {
-			if age(&marker).is_none_or(|age| age > FRESH)
-				&& let Err(error) = self.refresh(&dir).await
-			{
-				tracing::info!(repo, %error, "couldn't fetch a repo, using the copy on disk");
-			}
-		} else if dir.exists() {
-			tracing::warn!(dir = %dir.display(), "a repo's folder isn't one the agent cloned, leaving it alone");
+		if !marker.is_file() {
+			self.clone_in_background(&repo, &dir).await?;
+			self.trim().await;
+		}
+		let held = self.lock(&repo).lock_owned().await;
+		if !marker.is_file() {
 			return Err(format!("couldn't read {repo} right now"));
-		} else {
-			self.check_size(&repo).await?;
-			self.clone_repo(&repo, &dir).await?;
+		}
+		if age(&marker).is_none_or(|age| age > FRESH)
+			&& let Err(error) = self.refresh(&dir, GIT_LIMIT).await
+		{
+			tracing::info!(repo, %error, "couldn't fetch a repo, using the copy on disk");
 		}
 		stamp(&dir.join(".git").join(USED));
 		Ok((dir, held))
 	}
 
-	async fn check_size(&self, repo: &str) -> Result<(), String> {
-		let response = self
-			.http
-			.get(format!("https://api.github.com/repos/{repo}"))
-			.header(header::USER_AGENT, USER_AGENT)
-			.header(header::ACCEPT, "application/vnd.github+json")
-			.timeout(GIT_LIMIT)
-			.send()
-			.await
-			.map_err(|error| format!("couldn't reach GitHub: {}", error.without_url()))?;
-		if response.status() == StatusCode::NOT_FOUND {
-			return Err(format!("{repo} is private or doesn't exist"));
-		}
-		let size = response
-			.error_for_status()
-			.map_err(|error| format!("couldn't look up {repo}: {}", error.without_url()))?
-			.json::<Value>()
-			.await
-			.ok()
-			.and_then(|info| info.get("size")?.as_u64())
-			.ok_or_else(|| format!("couldn't look up {repo}'s size"))?;
-		if size > MAX_REPO_KB {
-			return Err(format!("{repo} is too big to clone ({} MB)", size / 1024));
-		}
-		Ok(())
+	async fn clone_in_background(&self, repo: &str, dir: &Path) -> Result<(), String> {
+		let lock = self.lock(repo);
+		let clones = self.clones.clone();
+		let cloning = self.cloning.clone();
+		let http = self.http.clone();
+		let root = self.root.clone();
+		let repo = repo.to_owned();
+		let dir = dir.to_path_buf();
+		let job = tokio::spawn(async move {
+			let _held = lock.lock_owned().await;
+			if dir.join(".git").join(FETCHED).is_file() {
+				return Ok(());
+			}
+			if dir.exists() {
+				tracing::warn!(dir = %dir.display(), "a repo's folder isn't one the agent cloned, leaving it alone");
+				return Err(format!("couldn't read {repo} right now"));
+			}
+			let _permit = clones
+				.acquire_owned()
+				.await
+				.map_err(|_| "the agent is shutting down".to_owned())?;
+			check_size(&http, &repo).await?;
+			clone_repo(&root, &cloning, &repo, &dir).await?;
+			stamp(&dir.join(".git").join(USED));
+			Ok(())
+		});
+		job.await
+			.map_err(|_| "the clone stopped".to_owned())
+			.and_then(|cloned| cloned)
 	}
 
-	/// Clones into a fresh folder next to `dir` and moves it into place only
-	/// once it's complete and stamped, so a failed clone never leaves a
-	/// half-written checkout and never touches anything already at `dir`.
-	async fn clone_repo(&self, repo: &str, dir: &Path) -> Result<(), String> {
-		let parent = dir.parent().unwrap_or(&self.root);
-		fs::create_dir_all(parent).map_err(|error| error.to_string())?;
-		// Repo names can't start with a dot (see `valid_part`), so this never
-		// collides with a checkout.
-		let temp_name = format!(".clone-{}", Uuid::now_v7());
-		let temp = parent.join(&temp_name);
-		let url = format!("https://github.com/{repo}.git");
-		let cloned = async {
-			git(
-				parent,
-				&[
-					"clone",
-					"--depth",
-					"1",
-					"--single-branch",
-					"--no-tags",
-					"-q",
-					&url,
-					&temp_name
-				],
-				CLONE_LIMIT
-			)
-			.await?;
-			fs::write(temp.join(".git").join(FETCHED), [])
-				.and_then(|()| fs::rename(&temp, dir))
-				.map_err(|error| error.to_string())
+	async fn trim(&self) {
+		let root = self.root.clone();
+		let Ok(mut found) = task::spawn_blocking(move || cached(&root)).await else {
+			return;
+		};
+		let mut total: u64 = found.iter().map(|repo| repo.bytes).sum();
+		if total <= MAX_CACHE_BYTES {
+			return;
 		}
-		.await;
-		if let Err(error) = cloned {
-			if temp.exists()
-				&& let Err(error) = fs::remove_dir_all(&temp)
-			{
-				tracing::warn!(dir = %temp.display(), %error, "couldn't remove a failed clone");
+		found.sort_by_key(|repo| Reverse(repo.used.unwrap_or(Duration::MAX)));
+		for repo in found {
+			if total <= MAX_CACHE_BYTES {
+				break;
 			}
-			tracing::info!(repo, %error, "couldn't clone a repo");
-			return Err(format!(
-				"couldn't clone {repo}: it's private, doesn't exist or is too big"
-			));
+			let lock = self.lock(&repo.repo);
+			let Ok(_held) = lock.try_lock() else {
+				continue;
+			};
+			if !repo.dir.join(".git").join(FETCHED).is_file() {
+				continue;
+			}
+			match fs::remove_dir_all(&repo.dir) {
+				Ok(()) => total = total.saturating_sub(repo.bytes),
+				Err(error) => {
+					tracing::warn!(dir = %repo.dir.display(), %error, "couldn't remove a repo over the cache size");
+				}
+			}
 		}
-		Ok(())
 	}
 
 	pub async fn search(
@@ -406,6 +552,10 @@ impl Repos {
 						.to_string_lossy()
 						.strip_prefix(".clone-")
 						.is_some_and(|id| Uuid::parse_str(id).is_ok())
+						&& !self
+							.cloning
+							.lock()
+							.is_ok_and(|running| running.contains(&entry.path()))
 						&& age(&entry.path()).is_some_and(|age| age > CLONE_LIMIT * 2)
 						&& let Err(error) = fs::remove_dir_all(entry.path())
 					{
@@ -432,12 +582,13 @@ impl Repos {
 						tracing::warn!(dir = %dir.display(), %error, "couldn't remove an unused repo");
 					}
 				} else if used.is_some_and(|used| used <= KEEP_WARM)
-					&& let Err(error) = self.refresh(&dir).await
+					&& let Err(error) = self.refresh(&dir, CLONE_LIMIT).await
 				{
 					tracing::info!(repo, %error, "couldn't refresh a repo");
 				}
 			}
 		}
+		self.trim().await;
 	}
 }
 
