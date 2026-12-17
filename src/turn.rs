@@ -22,6 +22,10 @@ const REPLY_RESERVE: Duration = Duration::from_secs(60);
 const MIN_TOOL_TIME: Duration = Duration::from_secs(5);
 const NO_TIME_NOTE: &str =
 	"There's no time left this turn for more lookups. Reply with what you have.";
+const AUDIT_HOLD: &str = "This is the daily check, so nothing goes to the player unless \
+	 something we owed them didn't happen. If it did (an unanswered message, a promised \
+	 update), call this again with broken_promise saying what. Otherwise fix your notes \
+	 and send nothing.";
 const SLOW_TOOL_NOTE: &str =
 	"That took too long and was stopped. Try something else, or reply with what you have.";
 const MAX_STEPS: usize = 40;
@@ -888,6 +892,17 @@ impl Turn<'_> {
 		done.map_err(|_| Slow::TimedOut)
 	}
 
+	fn audit_only(&self) -> bool {
+		self.wake.as_deref().is_some_and(|wake| {
+			let reasons: Vec<&str> = wake
+				.split(',')
+				.map(str::trim)
+				.filter(|reason| !reason.is_empty())
+				.collect();
+			!reasons.is_empty() && reasons.iter().all(|reason| *reason == "audit")
+		})
+	}
+
 	fn slow_tools(&self) -> bool {
 		let running = self.tool_started.map_or(Duration::ZERO, |at| at.elapsed());
 		self.tool_started.is_some() || (self.tool_time + running) * 2 >= TURN_LIMIT
@@ -929,6 +944,17 @@ impl Turn<'_> {
 		if name == USE_OPUS {
 			let (text, error) = self.use_opus(model);
 			return Ok(tool_result(&id, &text, error));
+		}
+		if matches!(name.as_str(), "reply" | "request_files") && self.audit_only() {
+			let promise = input
+				.get("broken_promise")
+				.and_then(Value::as_str)
+				.map(str::trim)
+				.unwrap_or_default();
+			if promise.is_empty() {
+				return Ok(tool_result(&id, AUDIT_HOLD, true));
+			}
+			tracing::info!(ticket = %self.ticket_id, promise, "the daily check found a broken promise");
 		}
 		if tools::LOCAL_TOOLS.contains(&name.as_str()) {
 			if self.used_tokens >= self.budget_tokens {

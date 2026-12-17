@@ -1,6 +1,9 @@
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
+const BROKEN_PROMISE: &str = "Only on the daily check (a <wake> that lists only audit): what we owed the \
+	 player and didn't do, such as an unanswered message or a promised update. Without \
+	 it, nothing goes to the player on the daily check.";
 pub const USE_OPUS: &str = "use_opus";
 
 /// Tools the worker runs itself instead of routing to the backend.
@@ -343,7 +346,8 @@ pub fn definitions() -> Value {
 				&json!({
 					"content": {"type": "string", "description": "The reply, at most 4,000 characters."},
 					"macro_id": {"type": "string", "description": "The macro this reply uses, if any."},
-					"article_id": {"type": "string", "description": "The Knowledgebase article this reply answers from, if any. The player sees it as a card under the reply."}
+					"article_id": {"type": "string", "description": "The Knowledgebase article this reply answers from, if any. The player sees it as a card under the reply."},
+					"broken_promise": {"type": "string", "description": BROKEN_PROMISE}
 				}),
 				&["content"]
 			)
@@ -380,7 +384,10 @@ pub fn definitions() -> Value {
 			"Ask the player for files. The player gets a one-click Send in game and in \
 			 the launcher, and the file's location on Discord.",
 			object(
-				&json!({"kinds": {"type": "array", "items": {"type": "string", "enum": request_kinds}, "minItems": 1}}),
+				&json!({
+					"kinds": {"type": "array", "items": {"type": "string", "enum": request_kinds}, "minItems": 1},
+					"broken_promise": {"type": "string", "description": BROKEN_PROMISE}
+				}),
 				&["kinds"]
 			)
 		),
