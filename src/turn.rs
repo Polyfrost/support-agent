@@ -1265,7 +1265,7 @@ impl Turn<'_> {
 	async fn end_slow(&self) {
 		self.end_with(json!({
 			"outcome": Outcome::Error.as_str(),
-			"screening_error": true,
+			"skip_breaker": true,
 			"detail": "The turn ran out of time waiting on slow tools."
 		}))
 		.await;
