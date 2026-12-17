@@ -43,6 +43,14 @@ fn due_at(ready_at: Option<&Value>) -> Instant {
 	now + wait.max(SETTLE)
 }
 
+fn wake_of(kind: Option<&str>, data: &Value, key: &str) -> Option<String> {
+	match kind {
+		Some("audit") => Some("audit".to_owned()),
+		Some("wake") => data.get(key).and_then(Value::as_str).map(str::to_owned),
+		_ => None
+	}
+}
+
 fn ticket_of(data: &Value) -> Option<Uuid> {
 	data.get("ticket_id")
 		.and_then(Value::as_str)
@@ -67,11 +75,15 @@ pub async fn catch_up(agent: &Agent, scheduler: &Scheduler) {
 				let Some(ticket_id) = ticket_of(item) else {
 					continue;
 				};
-				let ready = (item.get("reason").and_then(Value::as_str)
-					== Some("message"))
-				.then(|| item.get("ready_at"))
-				.flatten();
-				if scheduler.schedule(ticket_id, due_at(ready)) {
+				let reason = item.get("reason").and_then(Value::as_str);
+				let ready = (reason == Some("message"))
+					.then(|| item.get("ready_at"))
+					.flatten();
+				if scheduler.schedule(
+					ticket_id,
+					due_at(ready),
+					wake_of(reason, item, "wake")
+				) {
 					picked += 1;
 				}
 			}
@@ -103,7 +115,7 @@ fn dispatch(name: &str, data: &str, scheduler: &Scheduler) -> bool {
 		Instant::now() + SETTLE
 	};
 	tracing::debug!(event = name, ticket = %ticket_id, "event");
-	scheduler.schedule(ticket_id, due);
+	scheduler.schedule(ticket_id, due, wake_of(Some(name), &data, "reason"));
 	false
 }
 
@@ -243,5 +255,32 @@ pub async fn poll(
 			return;
 		}
 		catch_up(&agent, &scheduler).await;
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use serde_json::json;
+
+	use super::wake_of;
+
+	#[test]
+	fn audits_wake_as_audit() {
+		let event = json!({ "ticket_id": "x", "kind": "stalled" });
+		assert_eq!(
+			wake_of(Some("audit"), &event, "reason").as_deref(),
+			Some("audit")
+		);
+		let item = json!({ "reason": "audit", "wake": null });
+		assert_eq!(
+			wake_of(Some("audit"), &item, "wake").as_deref(),
+			Some("audit")
+		);
+		let wake = json!({ "reason": "snooze_end" });
+		assert_eq!(
+			wake_of(Some("wake"), &wake, "reason").as_deref(),
+			Some("snooze_end")
+		);
+		assert_eq!(wake_of(Some("message"), &wake, "reason"), None);
 	}
 }

@@ -25,7 +25,8 @@ struct Slot {
 	due: Option<Instant>,
 	running: bool,
 	retried: bool,
-	recheck: bool
+	recheck: bool,
+	wake: Option<String>
 }
 
 pub struct Scheduler {
@@ -43,7 +44,7 @@ impl Scheduler {
 		}
 	}
 
-	pub fn schedule(&self, ticket_id: Uuid, due: Instant) -> bool {
+	pub fn schedule(&self, ticket_id: Uuid, due: Instant, wake: Option<String>) -> bool {
 		if self
 			.only
 			.as_ref()
@@ -56,12 +57,13 @@ impl Scheduler {
 			let slot = slots.entry(ticket_id).or_default();
 			slot.due = Some(slot.due.map_or(due, |current| current.min(due)));
 			slot.recheck |= slot.running;
+			add_wake(&mut slot.wake, wake);
 		}
 		self.wake.notify_one();
 		true
 	}
 
-	fn take_due(&self, now: Instant, limit: usize) -> Vec<(Uuid, bool)> {
+	fn take_due(&self, now: Instant, limit: usize) -> Vec<(Uuid, bool, Option<String>)> {
 		let Ok(mut slots) = self.slots.lock() else {
 			return Vec::new();
 		};
@@ -77,15 +79,22 @@ impl Scheduler {
 				let slot = slots.get_mut(&id)?;
 				slot.running = true;
 				slot.due = None;
-				Some((id, std::mem::take(&mut slot.recheck)))
+				Some((id, std::mem::take(&mut slot.recheck), slot.wake.take()))
 			})
 			.collect()
 	}
 
-	fn put_back(&self, ticket_id: Uuid, due: Instant, recheck: bool) {
+	fn put_back(
+		&self,
+		ticket_id: Uuid,
+		due: Instant,
+		recheck: bool,
+		wake: Option<String>
+	) {
 		if let Ok(mut slots) = self.slots.lock() {
 			let slot = slots.entry(ticket_id).or_default();
 			slot.running = false;
+			add_wake(&mut slot.wake, wake);
 			slot.due = Some(slot.due.map_or(due, |current| current.min(due)));
 			slot.recheck |= recheck;
 		}
@@ -101,7 +110,7 @@ impl Scheduler {
 		})
 	}
 
-	fn finish(&self, ticket_id: Uuid, disposition: Disposition) {
+	fn finish(&self, ticket_id: Uuid, disposition: Disposition, wake: Option<String>) {
 		if let Ok(mut slots) = self.slots.lock() {
 			let now = Instant::now();
 			let slot = slots.entry(ticket_id).or_default();
@@ -109,21 +118,43 @@ impl Scheduler {
 			let later = |slot: &mut Slot, at: Instant| {
 				slot.due = Some(slot.due.map_or(at, |current| current.min(at)));
 			};
-			match disposition {
-				Disposition::RetryAfter(wait) => later(slot, now + wait),
+			let retry = match disposition {
+				Disposition::RetryAfter(wait) => {
+					later(slot, now + wait);
+					true
+				}
 				Disposition::Failed if !slot.retried => {
 					slot.retried = true;
 					later(slot, now + RETRY_AFTER_FAILURE);
+					true
 				}
 				Disposition::Done | Disposition::Drop | Disposition::Failed => {
 					slot.retried = false;
+					false
 				}
+			};
+			if retry {
+				add_wake(&mut slot.wake, wake);
 			}
 			if slot.due.is_none() && !slot.retried {
 				slots.remove(&ticket_id);
 			}
 		}
 		self.wake.notify_one();
+	}
+}
+
+fn add_wake(slot: &mut Option<String>, wake: Option<String>) {
+	let Some(wake) = wake else { return };
+	let Some(current) = slot else {
+		*slot = Some(wake);
+		return;
+	};
+	for reason in wake.split(", ") {
+		if !current.split(", ").any(|known| known == reason) {
+			current.push_str(", ");
+			current.push_str(reason);
+		}
 	}
 }
 
@@ -139,9 +170,11 @@ pub async fn run(
 			break;
 		}
 		let now = Instant::now();
-		for (ticket_id, recheck) in scheduler.take_due(now, permits.available_permits()) {
+		for (ticket_id, recheck, wake) in
+			scheduler.take_due(now, permits.available_permits())
+		{
 			let Ok(permit) = permits.clone().try_acquire_owned() else {
-				scheduler.put_back(ticket_id, now, recheck);
+				scheduler.put_back(ticket_id, now, recheck, wake);
 				continue;
 			};
 			let agent = agent.clone();
@@ -152,10 +185,10 @@ pub async fn run(
 						tracing::debug!(ticket = %ticket_id, "the last turn already covered this ticket");
 						Disposition::Done
 					} else {
-						turn::run(agent, ticket_id).await
+						turn::run(agent, ticket_id, wake.clone()).await
 					};
 				drop(permit);
-				scheduler.finish(ticket_id, disposition);
+				scheduler.finish(ticket_id, disposition, wake);
 			});
 		}
 		let wake_at = scheduler.next_due().unwrap_or(now + IDLE).max(now);
@@ -181,5 +214,75 @@ pub async fn run(
 			 expire on their own"
 		);
 		tasks.abort_all();
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use tokio::time::Instant;
+	use uuid::Uuid;
+
+	use super::Scheduler;
+	use crate::turn::Disposition;
+
+	#[test]
+	fn wake_reason_survives_a_retry() {
+		let scheduler = Scheduler::new(None);
+		let ticket = Uuid::now_v7();
+		let now = Instant::now();
+		scheduler.schedule(ticket, now, Some("audit".to_owned()));
+		scheduler.schedule(ticket, now, None);
+		let taken = scheduler.take_due(now, 1);
+		assert_eq!(taken, vec![(ticket, false, Some("audit".to_owned()))]);
+		scheduler.finish(ticket, Disposition::Failed, Some("audit".to_owned()));
+		let retry = scheduler.next_due().expect("a failed turn is retried");
+		assert_eq!(scheduler.take_due(retry, 1)[0].2.as_deref(), Some("audit"));
+		scheduler.finish(ticket, Disposition::Done, None);
+		assert!(scheduler.next_due().is_none());
+	}
+
+	#[test]
+	fn failed_turn_keeps_its_reason_through_a_new_event() {
+		let scheduler = Scheduler::new(None);
+		let ticket = Uuid::now_v7();
+		let now = Instant::now();
+		scheduler.schedule(ticket, now, Some("audit".to_owned()));
+		scheduler.take_due(now, 1);
+		scheduler.schedule(ticket, now, None);
+		scheduler.finish(ticket, Disposition::Failed, Some("audit".to_owned()));
+		assert_eq!(
+			scheduler.take_due(now, 1),
+			vec![(ticket, true, Some("audit".to_owned()))]
+		);
+	}
+
+	#[test]
+	fn coalesced_wake_reasons_are_all_kept() {
+		let scheduler = Scheduler::new(None);
+		let ticket = Uuid::now_v7();
+		let now = Instant::now();
+		scheduler.schedule(ticket, now, Some("tracked_open".to_owned()));
+		scheduler.schedule(ticket, now, Some("audit".to_owned()));
+		scheduler.schedule(ticket, now, Some("audit".to_owned()));
+		let taken = scheduler.take_due(now, 1);
+		assert_eq!(taken[0].2.as_deref(), Some("tracked_open, audit"));
+		scheduler.schedule(ticket, now, Some("snooze_end".to_owned()));
+		scheduler.finish(ticket, Disposition::Failed, taken[0].2.clone());
+		assert_eq!(
+			scheduler.take_due(now, 1)[0].2.as_deref(),
+			Some("snooze_end, tracked_open, audit")
+		);
+	}
+
+	#[test]
+	fn follow_up_drops_the_finished_wake_reason() {
+		let scheduler = Scheduler::new(None);
+		let ticket = Uuid::now_v7();
+		let now = Instant::now();
+		scheduler.schedule(ticket, now, Some("audit".to_owned()));
+		scheduler.take_due(now, 1);
+		scheduler.schedule(ticket, now, None);
+		scheduler.finish(ticket, Disposition::Done, Some("audit".to_owned()));
+		assert_eq!(scheduler.take_due(now, 1), vec![(ticket, true, None)]);
 	}
 }

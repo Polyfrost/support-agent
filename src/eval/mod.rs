@@ -306,7 +306,15 @@ fn eval_config() -> Result<Config, String> {
 		keepalive: false,
 		work_poll: Duration::from_secs(300),
 		shutdown_grace: Duration::from_secs(0),
-		tickets: None
+		tickets: None,
+		repos_dir: PathBuf::from(
+			config::optional("SUPPORT_AGENT_REPOS_DIR").unwrap_or_else(|| "repos".to_owned())
+		),
+		mods_dir: PathBuf::from(
+			config::optional("SUPPORT_AGENT_MODS_DIR").unwrap_or_else(|| "mods".to_owned())
+		),
+		decompiler: config::optional("SUPPORT_AGENT_DECOMPILER").map(PathBuf::from),
+		sentry: None
 	})
 }
 
@@ -454,6 +462,7 @@ async fn replay(
 		eval_config()?,
 		backend,
 		anthropic(http, options.live)?,
+		http.clone(),
 		run_id
 	));
 	agent.refresh_library().await;
@@ -466,7 +475,7 @@ async fn replay(
 	let mut runs = stream::iter(ids)
 		.map(|(uuid, id)| {
 			let agent = agent.clone();
-			async move { (uuid, id, turn::run(agent, uuid).await) }
+			async move { (uuid, id, turn::run(agent, uuid, None).await) }
 		})
 		.buffer_unordered(options.concurrency);
 	while let Some((uuid, id, disposition)) = runs.next().await {

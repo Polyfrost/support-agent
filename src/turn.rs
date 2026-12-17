@@ -3,18 +3,31 @@ use std::{fmt::Write, sync::Arc, time::Duration};
 use chrono::{DateTime, FixedOffset};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use tokio::time::{Instant, timeout_at};
+use tokio::time::{Instant, timeout, timeout_at};
 use uuid::Uuid;
 
 use crate::{
 	agent::{self, Agent, CLASSIFY, DIGEST, MACRO},
 	anthropic::{CallError, Message, Model},
 	backend::{CallFailure, ToolError},
-	render::{self, Digest, TurnView},
+	mods::Source,
+	render::{self, Digest, RawSlice, TurnView},
+	spark,
 	tools::{self, Kind, USE_OPUS}
 };
 
 const TURN_LIMIT: Duration = Duration::from_secs(285);
+const TOOL_LIMIT: Duration = Duration::from_secs(90);
+const REPLY_RESERVE: Duration = Duration::from_secs(60);
+const MIN_TOOL_TIME: Duration = Duration::from_secs(5);
+const NO_TIME_NOTE: &str =
+	"There's no time left this turn for more lookups. Reply with what you have.";
+const AUDIT_HOLD: &str = "This is the daily check, so nothing goes to the player unless \
+	 something we owed them didn't happen. If it did (an unanswered message, a promised \
+	 update), call this again with broken_promise saying what. Otherwise fix your notes \
+	 and send nothing.";
+const SLOW_TOOL_NOTE: &str =
+	"That took too long and was stopped. Try something else, or reply with what you have.";
 const MAX_STEPS: usize = 40;
 const SCREENING_WAIT: Duration = Duration::from_secs(15);
 const OVER_BUDGET_CALLS: u32 = 2;
@@ -22,7 +35,34 @@ const MAIN_MAX_TOKENS: u32 = 16_000;
 const DIGEST_CHUNK: usize = 240_000;
 const HEAD_LINES: u64 = 400;
 const TAIL_LINES: u64 = 400;
-const GREPS: [&str; 4] = ["exception", "caused by", "/error]", "suspected mod"];
+const GREPS: [&str; 10] = [
+	"exception",
+	"caused by",
+	"/error]",
+	"suspected mod",
+	"mixin apply",
+	"invalidinjection",
+	"entrypoint",
+	"outofmemory",
+	"renderer",
+	"vulkan"
+];
+const RAW_LOG_CHARS: usize = 16_000;
+const RAW_TURN_CHARS: usize = 32_000;
+const MIN_SLICE_CHARS: usize = 400;
+const SLICE_RANKS: [&str; 10] = [
+	"exception",
+	"caused by",
+	"suspected mod",
+	"mixin apply",
+	"invalidinjection",
+	"/error]",
+	"entrypoint",
+	"outofmemory",
+	"renderer",
+	"vulkan"
+];
+const DIGEST_CACHE: usize = 200;
 const MACRO_PREVIEW: usize = 600;
 const BUDGET_NOTE: &str =
 	"This turn's reading budget is used up. Stop reading and reply with what you have.";
@@ -66,7 +106,22 @@ enum TurnError {
 	Stale,
 	HandedOff,
 	Balance,
+	SlowTools,
 	Failed(String)
+}
+
+enum Slow {
+	NoTime,
+	TimedOut
+}
+
+impl Slow {
+	fn note(&self) -> &'static str {
+		match self {
+			Self::NoTime => NO_TIME_NOTE,
+			Self::TimedOut => SLOW_TOOL_NOTE
+		}
+	}
 }
 
 #[derive(Debug, Deserialize)]
@@ -112,7 +167,10 @@ struct Turn<'a> {
 	delivery: Option<String>,
 	wrote: bool,
 	handed: bool,
-	last_request: Option<(Model, Value, Instant)>
+	last_request: Option<(Model, Value, Instant)>,
+	tool_started: Option<Instant>,
+	tool_time: Duration,
+	wake: Option<String>
 }
 
 fn ends_turn(error: &ToolError) -> bool {
@@ -160,6 +218,27 @@ fn kind_of(message: &Value) -> &str {
 	message
 		.get("author_kind")
 		.and_then(Value::as_str)
+		.unwrap_or_default()
+}
+
+fn latest_player_words(ticket: &Value) -> String {
+	let messages = items(ticket, "messages");
+	let start = messages
+		.iter()
+		.rposition(|message| matches!(kind_of(message), "agent" | "staff"))
+		.map_or(0, |at| at + 1);
+	let fresh: Vec<String> = messages[start..]
+		.iter()
+		.filter(|message| kind_of(message) == "contact")
+		.map(|message| render::unwrap(&render::text(message, "content")).to_owned())
+		.collect();
+	if !fresh.is_empty() {
+		return fresh.join("\n");
+	}
+	messages
+		.iter()
+		.rfind(|message| kind_of(message) == "contact")
+		.map(|message| render::unwrap(&render::text(message, "content")).to_owned())
 		.unwrap_or_default()
 }
 
@@ -342,6 +421,7 @@ impl Turn<'_> {
 			|| is_set(ticket, "solve_check")
 			|| is_set(ticket, "info_gathering_since")
 			|| is_set(ticket, "audit_finding")
+			|| is_set(ticket, "wake")
 		{
 			return Ok(None);
 		}
@@ -399,7 +479,10 @@ impl Turn<'_> {
 			|| is_set(ticket, "solve_check")
 			|| is_set(ticket, "info_gathering_since")
 			|| is_set(ticket, "audit_finding")
+			|| is_set(ticket, "wake")
 			|| !items(ticket, "whispers").is_empty()
+			|| !items(ticket, "tracked_issues").is_empty()
+			|| !items(ticket, "issues").is_empty()
 			|| items(ticket, "messages")
 				.iter()
 				.any(|message| matches!(kind_of(message), "agent" | "staff"))
@@ -418,6 +501,17 @@ impl Turn<'_> {
 		let entries: Vec<&Value> = list(&macros, "items")
 			.iter()
 			.filter(|entry| entry.get("stale").and_then(Value::as_bool) != Some(true))
+			.filter(|entry| {
+				["tags", "requests"].iter().all(|key| {
+					entry
+						.pointer(&format!("/actions/{key}"))
+						.and_then(Value::as_array)
+						.is_none_or(Vec::is_empty)
+				}) && entry
+					.pointer("/actions/status")
+					.and_then(Value::as_str)
+					.is_none_or(|status| status == "resolved")
+			})
 			.collect();
 		if entries.is_empty() {
 			return Ok(None);
@@ -466,10 +560,15 @@ impl Turn<'_> {
 			}
 			body
 		};
+		let resolves = chosen
+			.pointer("/actions/resolution")
+			.and_then(Value::as_str)
+			.is_some_and(|resolution| !resolution.is_empty());
 		let body = json!({
 			"turn_id": self.turn_id,
 			"content": content,
-			"macro_id": id
+			"macro_id": id,
+			"macro_resolve": resolves
 		});
 		match self
 			.agent
@@ -496,7 +595,10 @@ impl Turn<'_> {
 		}
 	}
 
-	async fn slices(&self, attachment_id: &str) -> Result<Option<String>, TurnError> {
+	async fn slices(
+		&self,
+		attachment_id: &str
+	) -> Result<Option<(String, Vec<RawSlice>)>, TurnError> {
 		let fetch = |range: Value| {
 			let mut arguments = json!({ "id": attachment_id, "turn_id": self.turn_id });
 			if let (Some(arguments), Value::Object(range)) =
@@ -517,36 +619,75 @@ impl Turn<'_> {
 				return Ok(None);
 			}
 		};
-		let mut text =
-			format!("=== lines 1 to {HEAD_LINES} ===\n{}\n", slice_text(&head));
+		let head_body = render::flatten(&slice_text(&head));
+		let head_label = format!("lines 1 to {HEAD_LINES}");
+		let mut text = format!("=== {head_label} ===\n{head_body}\n");
+		let mut raw = vec![RawSlice {
+			order: 0,
+			rank: 2,
+			label: head_label,
+			body: head_body
+		}];
 		let total = head.get("total_lines").and_then(Value::as_u64);
 		if total.is_some_and(|total| total <= HEAD_LINES) {
-			return Ok(Some(text));
+			return Ok(Some((text, raw)));
 		}
 		let tail_from =
 			total.map(|total| total.saturating_sub(TAIL_LINES - 1).max(HEAD_LINES + 1));
-		let mut ranges: Vec<(String, Value)> = GREPS
-			.iter()
-			.map(|needle| {
-				let mut range = json!({ "from": HEAD_LINES + 1, "grep": needle });
-				if let Some(tail_from) = tail_from {
-					range["to"] = json!(tail_from - 1);
-				}
-				(format!("lines containing \"{needle}\""), range)
-			})
-			.collect();
+		let mut ranges: Vec<(String, Value)> = Vec::new();
 		if let (Some(total), Some(tail_from)) = (total, tail_from) {
 			ranges.push((
 				format!("lines {tail_from} to {total}"),
 				json!({ "from": tail_from, "to": total })
 			));
 		}
+		let tail_label = ranges.first().map(|(label, _)| label.clone());
+		ranges.extend(GREPS.iter().map(|needle| {
+			let mut range = json!({ "from": HEAD_LINES + 1, "grep": needle });
+			if let Some(tail_from) = tail_from {
+				range["to"] = json!(tail_from - 1);
+			}
+			(format!("lines containing \"{needle}\""), range)
+		}));
+		let bytes_left =
+			|slice: &Value| slice.get("log_bytes_left").and_then(Value::as_u64);
+		let floor = bytes_left(&head).map(|left| left / 2);
+		let mut left = bytes_left(&head);
+		let mut tail = String::new();
 		for (label, range) in ranges {
-			match fetch(range).await {
+			if left.zip(floor).is_some_and(|(left, floor)| left < floor) {
+				break;
+			}
+			let result = fetch(range).await;
+			if let Ok(slice) = &result {
+				left = bytes_left(slice).or(left);
+			}
+			match result {
 				Ok(slice) if withheld(&slice) => return Err(TurnError::HandedOff),
 				Ok(slice) if slice.get("matches").and_then(Value::as_u64) == Some(0) => {}
 				Ok(slice) => {
-					let _ = writeln!(text, "=== {label} ===\n{}", slice_text(&slice));
+					let body = render::flatten(&slice_text(&slice));
+					let part = format!("=== {label} ===\n{body}\n");
+					let is_tail = tail_label.as_ref() == Some(&label);
+					let rank = if is_tail {
+						0
+					} else {
+						SLICE_RANKS
+							.iter()
+							.position(|needle| label.contains(&format!("\"{needle}\"")))
+							.map_or(SLICE_RANKS.len() + 1, |at| if at < 2 { 1 } else { at + 1 })
+					};
+					raw.push(RawSlice {
+						order: if is_tail { usize::MAX } else { raw.len() },
+						rank,
+						label,
+						body
+					});
+					if is_tail {
+						tail = part;
+					} else {
+						text.push_str(&part);
+					}
 				}
 				Err(CallFailure::Tool(error)) if ends_turn(&error) => {
 					return Err(TurnError::Stale);
@@ -557,7 +698,8 @@ impl Turn<'_> {
 				}
 			}
 		}
-		Ok(Some(text))
+		text.push_str(&tail);
+		Ok(Some((text, raw)))
 	}
 
 	async fn digest_logs(&mut self, ticket: &Value) -> Result<Vec<Digest>, TurnError> {
@@ -571,11 +713,11 @@ impl Turn<'_> {
 			.filter(|id| !id.is_empty())
 			.collect();
 		let known = |id: &str| {
-			self.agent
-				.digests
-				.lock()
-				.ok()
-				.and_then(|digests| digests.get(id).cloned())
+			self.agent.digests.lock().ok().and_then(|digests| {
+				digests
+					.get(id)
+					.map(|(text, raw, _)| (text.clone(), raw.clone()))
+			})
 		};
 		let fresh: Vec<String> = logs
 			.iter()
@@ -587,7 +729,7 @@ impl Turn<'_> {
 			&& self.agent.backend.has_tool(ATTACHMENT_TEXT).await
 		{
 			for id in fresh {
-				let Some(slices) = self.slices(&id).await? else {
+				let Some((slices, raw)) = self.slices(&id).await? else {
 					continue;
 				};
 				let mut parts = Vec::new();
@@ -619,7 +761,18 @@ impl Turn<'_> {
 					{
 						let text = render::text(&result, "digest");
 						if let Ok(mut digests) = self.agent.digests.lock() {
-							digests.insert(id.clone(), text);
+							if digests.len() >= DIGEST_CACHE
+								&& let Some(oldest) = digests
+									.iter()
+									.min_by_key(|(_, (_, _, added))| *added)
+									.map(|(id, _)| id.clone())
+							{
+								digests.remove(&oldest);
+							}
+							digests.insert(
+								id.clone(),
+								(text, raw, Instant::now())
+							);
 						}
 					}
 					Ok(_) => return Err(TurnError::HandedOff),
@@ -633,12 +786,17 @@ impl Turn<'_> {
 				}
 			}
 		}
+		let budget = RAW_TURN_CHARS
+			.checked_div(logs.len())
+			.unwrap_or(RAW_TURN_CHARS)
+			.min(RAW_LOG_CHARS);
 		Ok(logs
 			.into_iter()
 			.filter_map(|id| {
-				known(&id).map(|text| Digest {
+				known(&id).map(|(text, raw)| Digest {
 					attachment_id: id,
-					text
+					text,
+					raw: pick_slices(&raw, budget)
 				})
 			})
 			.collect())
@@ -708,6 +866,39 @@ impl Turn<'_> {
 		})
 	}
 
+	async fn timed<T>(&mut self, work: impl Future<Output = T>) -> Result<T, Slow> {
+		let limit = self
+			.deadline
+			.saturating_duration_since(Instant::now())
+			.saturating_sub(REPLY_RESERVE)
+			.min(TOOL_LIMIT);
+		if limit < MIN_TOOL_TIME {
+			return Err(Slow::NoTime);
+		}
+		let started = Instant::now();
+		self.tool_started = Some(started);
+		let done = timeout(limit, work).await;
+		self.tool_started = None;
+		self.tool_time += started.elapsed();
+		done.map_err(|_| Slow::TimedOut)
+	}
+
+	fn audit_only(&self) -> bool {
+		self.wake.as_deref().is_some_and(|wake| {
+			let reasons: Vec<&str> = wake
+				.split(',')
+				.map(str::trim)
+				.filter(|reason| !reason.is_empty())
+				.collect();
+			!reasons.is_empty() && reasons.iter().all(|reason| *reason == "audit")
+		})
+	}
+
+	fn slow_tools(&self) -> bool {
+		let running = self.tool_started.map_or(Duration::ZERO, |at| at.elapsed());
+		self.tool_started.is_some() || (self.tool_time + running) * 2 >= TURN_LIMIT
+	}
+
 	fn use_opus(&self, model: &mut Model) -> (String, bool) {
 		if *model == Model::Opus {
 			return ("This turn is already on Opus.".to_owned(), false);
@@ -745,6 +936,82 @@ impl Turn<'_> {
 			let (text, error) = self.use_opus(model);
 			return Ok(tool_result(&id, &text, error));
 		}
+		if matches!(name.as_str(), "reply" | "request_files") && self.audit_only() {
+			let promise = input
+				.get("broken_promise")
+				.and_then(Value::as_str)
+				.map(str::trim)
+				.unwrap_or_default();
+			if promise.is_empty() {
+				return Ok(tool_result(&id, AUDIT_HOLD, true));
+			}
+			tracing::info!(ticket = %self.ticket_id, promise, "the daily check found a broken promise");
+		}
+		if tools::LOCAL_TOOLS.contains(&name.as_str()) {
+			if self.used_tokens >= self.budget_tokens {
+				return Ok(tool_result(&id, BUDGET_NOTE, true));
+			}
+			let agent = self.agent;
+			let text =
+				|key: &str| input.get(key).and_then(Value::as_str).unwrap_or_default();
+			let repos = &agent.repos;
+			let jar = || Source {
+				project: text("mod"),
+				mc_version: input.get("mc_version").and_then(Value::as_str),
+				loader: input.get("loader").and_then(Value::as_str),
+				version: input.get("version").and_then(Value::as_str)
+			};
+			let work = async {
+				match name.as_str() {
+					"search_code" =>
+						repos
+							.search(
+								text("repo"),
+								text("q"),
+								input.get("path").and_then(Value::as_str)
+							)
+							.await,
+					"find_files" => repos.find(text("repo"), text("name")).await,
+					"read_code" =>
+						repos
+							.read(
+								text("repo"),
+								text("path"),
+								input.get("from").and_then(Value::as_u64),
+								input.get("to").and_then(Value::as_u64)
+							)
+							.await,
+					"read_spark" => spark::read(&agent.http, text("url")).await,
+					"search_sentry" => agent.sentry.search(text("query")).await,
+					"read_sentry_issue" => agent.sentry.read(text("issue_id")).await,
+					"inspect_mod" => agent.mods.inspect(&jar()).await,
+					"read_mod_file" =>
+						agent
+							.mods
+							.read(
+								&jar(),
+								text("path"),
+								input.get("from").and_then(Value::as_u64)
+							)
+							.await,
+					_ => agent.mods.decompile(&jar(), text("class")).await
+				}
+			};
+			let result = match self.timed(work).await {
+				Ok(result) => result,
+				Err(slow) => return Ok(tool_result(&id, slow.note(), true))
+			};
+			let source = match name.as_str() {
+				"search_code" | "find_files" | "read_code" => "github",
+				"read_spark" => "spark",
+				"search_sentry" | "read_sentry_issue" => "sentry",
+				_ => "mod"
+			};
+			return Ok(match result {
+				Ok(found) => tool_result(&id, &render::wrap(source, &found), false),
+				Err(error) => tool_result(&id, &render::wrap(source, &error), true)
+			});
+		}
 		let Some(route) = tools::route(&name, &input, self.ticket_id, self.turn_id)
 		else {
 			return Ok(tool_result(
@@ -765,7 +1032,16 @@ impl Turn<'_> {
 				true
 			));
 		}
-		match self.agent.backend.call(route.tool, route.arguments).await {
+		let agent = self.agent;
+		let called = if route.kind == Kind::Read {
+			match self.timed(agent.backend.call(route.tool, route.arguments)).await {
+				Ok(called) => called,
+				Err(slow) => return Ok(tool_result(&id, slow.note(), true))
+			}
+		} else {
+			agent.backend.call(route.tool, route.arguments).await
+		};
+		match called {
 			Ok(value) => {
 				match route.kind {
 					Kind::Reply => self.note_reply(&value),
@@ -814,7 +1090,12 @@ impl Turn<'_> {
 		let persona = ticket.get("persona").and_then(Value::as_str);
 		let system = self
 			.agent
-			.system_blocks(self.prompt_version, persona, self.link_approval_timeout_secs);
+			.system_blocks(
+				self.prompt_version,
+				persona,
+				self.link_approval_timeout_secs,
+				&latest_player_words(ticket)
+			);
 		let mut messages =
 			vec![json!({ "role": "user", "content": render::turn_message(&view) })];
 		let mut budget_noted = false;
@@ -864,9 +1145,14 @@ impl Turn<'_> {
 	}
 
 	async fn attempt(&mut self) -> Result<Outcome, TurnError> {
-		let ticket = self
+		let mut ticket = self
 			.read("get_support_agent_ticket", json!({ "id": self.ticket_id }))
 			.await?;
+		if let Some(wake) = self.wake.clone()
+			&& let Some(fields) = ticket.as_object_mut()
+		{
+			fields.insert("wake".to_owned(), Value::String(wake));
+		}
 		let history = self
 			.optional(
 				"support_agent_contact_history",
@@ -935,12 +1221,24 @@ impl Turn<'_> {
 	}
 
 	async fn end(&self, outcome: Outcome) {
-		let body = json!({
-			"outcome": outcome.as_str(),
-			"model": self.highest.map(Model::id),
-			"main_model": self.ran_model.id(),
-			"prompt_version": self.prompt_version
-		});
+		self.end_with(json!({ "outcome": outcome.as_str() })).await;
+	}
+
+	async fn end_slow(&self) {
+		self.end_with(json!({
+			"outcome": Outcome::Error.as_str(),
+			"screening_error": true,
+			"detail": "The turn ran out of time waiting on slow tools."
+		}))
+		.await;
+	}
+
+	async fn end_with(&self, mut body: Value) {
+		if let Some(fields) = body.as_object_mut() {
+			fields.insert("model".to_owned(), json!(self.highest.map(Model::id)));
+			fields.insert("main_model".to_owned(), json!(self.ran_model.id()));
+			fields.insert("prompt_version".to_owned(), json!(self.prompt_version));
+		}
 		let ended = self
 			.agent
 			.backend
@@ -994,7 +1292,11 @@ fn start_failure(failure: CallFailure) -> Disposition {
 	}
 }
 
-pub async fn run(agent: Arc<Agent>, ticket_id: Uuid) -> Disposition {
+pub async fn run(
+	agent: Arc<Agent>,
+	ticket_id: Uuid,
+	wake: Option<String>
+) -> Disposition {
 	agent.keepalive.forget(ticket_id);
 	let started = match agent
 		.backend
@@ -1063,7 +1365,10 @@ pub async fn run(agent: Arc<Agent>, ticket_id: Uuid) -> Disposition {
 		delivery: None,
 		wrote: false,
 		handed: false,
-		last_request: None
+		last_request: None,
+		tool_started: None,
+		tool_time: Duration::ZERO,
+		wake
 	};
 	tracing::info!(
 		ticket = %ticket_id,
@@ -1082,6 +1387,7 @@ pub async fn run(agent: Arc<Agent>, ticket_id: Uuid) -> Disposition {
 	} else if agent.anthropic.has_key(&turn.key_ref) {
 		match timeout_at(turn.deadline, turn.body()).await {
 			Ok(result) => result,
+			Err(_) if turn.slow_tools() => Err(TurnError::SlowTools),
 			Err(_) => Err(TurnError::Failed("the turn ran over its time".to_owned()))
 		}
 	} else {
@@ -1119,10 +1425,50 @@ pub async fn run(agent: Arc<Agent>, ticket_id: Uuid) -> Disposition {
 			turn.end(Outcome::Error).await;
 			Disposition::Failed
 		}
+		Err(TurnError::SlowTools) => {
+			tracing::warn!(ticket = %ticket_id, "the turn ran over its time waiting on tools");
+			turn.end_slow().await;
+			Disposition::Failed
+		}
 		Err(TurnError::Failed(reason)) => {
 			tracing::warn!(ticket = %ticket_id, %reason, "the turn failed");
 			turn.end(Outcome::Error).await;
 			Disposition::Failed
 		}
 	}
+}
+
+fn pick_slices(slices: &[RawSlice], budget: usize) -> String {
+	let mut ranked: Vec<&RawSlice> = slices.iter().collect();
+	ranked.sort_by_key(|slice| (slice.rank, slice.order));
+	let mut left = budget;
+	let mut chosen: Vec<(usize, String)> = Vec::new();
+	for slice in ranked {
+		let header = format!("=== {} ===\n", slice.label);
+		let room = left
+			.saturating_sub(header.chars().count() + 1)
+			.min(budget / 2);
+		if room < MIN_SLICE_CHARS {
+			continue;
+		}
+		let body = trim_middle(&slice.body, room);
+		left = left.saturating_sub(header.chars().count() + body.chars().count() + 1);
+		chosen.push((slice.order, format!("{header}{body}\n")));
+	}
+	chosen.sort_by_key(|(order, _)| *order);
+	chosen.into_iter().map(|(_, part)| part).collect()
+}
+
+fn trim_middle(text: &str, limit: usize) -> String {
+	let count = text.chars().count();
+	if count <= limit {
+		return text.to_owned();
+	}
+	let half = limit / 2;
+	let head: String = text.chars().take(half).collect();
+	let tail: String = text.chars().skip(count - half).collect();
+	format!(
+		"{head}\n=== {} characters left out, use read_log ===\n{tail}",
+		count - limit
+	)
 }

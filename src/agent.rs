@@ -4,8 +4,12 @@ use std::{
 	time::Duration
 };
 
+use reqwest::Client;
 use serde_json::{Value, json};
-use tokio::{sync::watch, time::sleep};
+use tokio::{
+	sync::watch,
+	time::{Instant, sleep}
+};
 use uuid::Uuid;
 
 use crate::{
@@ -13,11 +17,16 @@ use crate::{
 	backend::Backend,
 	config::Config,
 	keepalive::KeepAlive,
+	mods::Mods,
+	persona,
+	render::RawSlice,
+	repos::Repos,
+	sentry::Sentry,
 	tools
 };
 
-pub const PROMPT_VERSION: &str = "agent-v3-2026-12-11";
-const PREVIOUS_PROMPT_VERSION: &str = "agent-v2-2026-12-08";
+pub const PROMPT_VERSION: &str = "agent-v4-2026-12-17";
+const PREVIOUS_PROMPT_VERSION: &str = "agent-v3-2026-12-11";
 const SYSTEM: &str = include_str!("prompts/system.txt");
 const PREVIOUS_SYSTEM: &str = include_str!("prompts/system-previous.txt");
 const PROMPTS: [(&str, &str); 2] = [
@@ -25,10 +34,13 @@ const PROMPTS: [(&str, &str); 2] = [
 	(PREVIOUS_PROMPT_VERSION, PREVIOUS_SYSTEM)
 ];
 const PERSONA: &str = include_str!("prompts/persona.txt");
+const DEFAULT_STYLE: &str = include_str!("prompts/style.txt");
 pub const CLASSIFY: &str = include_str!("prompts/classify.txt");
 pub const DIGEST: &str = include_str!("prompts/digest.txt");
 pub const MACRO: &str = include_str!("prompts/macro.txt");
 const DEFAULT_PERSONA: &str = "Frost";
+
+pub type CachedDigest = (String, Vec<RawSlice>, Instant);
 const LIBRARY_REFRESH: Duration = Duration::from_mins(15);
 
 fn entries(value: &Value) -> Vec<&Value> {
@@ -126,19 +138,35 @@ pub struct Agent {
 	pub backend: Backend,
 	pub anthropic: Anthropic,
 	pub keepalive: KeepAlive,
-	pub digests: Mutex<HashMap<String, String>>,
+	pub digests: Mutex<HashMap<String, CachedDigest>>,
 	pub run_id: Uuid,
+	pub repos: Repos,
+	pub http: Client,
+	pub sentry: Sentry,
+	pub mods: Mods,
 	library: RwLock<String>,
 	tools: Value
 }
 
 impl Agent {
 	pub fn new(
-		config: Config,
+		mut config: Config,
 		backend: Backend,
 		anthropic: Anthropic,
+		http: Client,
 		run_id: Uuid
 	) -> Self {
+		let repos = Repos::new(config.repos_dir.clone(), http.clone());
+		let sentry = Sentry::new(
+			http.clone(),
+			config.sentry.take(),
+			config.backend_url.clone()
+		);
+		let mods = Mods::new(
+			http.clone(),
+			config.mods_dir.clone(),
+			config.decompiler.clone()
+		);
 		Self {
 			config,
 			backend,
@@ -146,6 +174,10 @@ impl Agent {
 			keepalive: KeepAlive::default(),
 			digests: Mutex::new(HashMap::new()),
 			run_id,
+			repos,
+			http,
+			sentry,
+			mods,
 			library: RwLock::default(),
 			tools: tools::definitions()
 		}
@@ -157,7 +189,8 @@ impl Agent {
 		&self,
 		prompt_version: &str,
 		persona: Option<&str>,
-		link_approval_timeout_secs: Option<u64>
+		link_approval_timeout_secs: Option<u64>,
+		query: &str
 	) -> Value {
 		let timeout = link_approval_timeout_secs
 			.map_or_else(|| self.config.link_approval_timeout.clone(), duration_words);
@@ -166,11 +199,29 @@ impl Agent {
 			.map(str::trim)
 			.filter(|name| !name.is_empty())
 			.unwrap_or(DEFAULT_PERSONA);
-		let style = self.config.personas.get(name).map_or("", String::as_str);
+		let own = self.config.personas.get(name);
+		if own.is_none() && !self.config.personas.is_empty() {
+			tracing::warn!(
+				persona = name,
+				"the personas file has no entry for this persona, so it gets the built-in style and no examples"
+			);
+		}
+		let rules = own
+			.and_then(|persona| persona.rules.as_deref())
+			.unwrap_or(DEFAULT_STYLE);
+		let examples = own.map_or(&[][..], |persona| persona.examples.as_slice());
+		let style = own.map_or("", |persona| persona.style.as_str());
 		let persona = PERSONA
 			.trim_end()
 			.replace("{{persona_name}}", name)
-			.replace("{{persona_style}}", style);
+			.replace("{{persona_style}}", style)
+			.replace("{{persona_rules}}", rules.trim_end());
+		let examples = persona::render_examples(&persona::similar(examples, query));
+		let persona = if examples.is_empty() {
+			persona
+		} else {
+			format!("{persona}\n\n{examples}")
+		};
 		let library = self
 			.library
 			.read()

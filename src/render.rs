@@ -10,7 +10,16 @@ const WRAP_CLOSE: &str = "</untrusted>";
 
 pub struct Digest {
 	pub attachment_id: String,
-	pub text: String
+	pub text: String,
+	pub raw: String
+}
+
+#[derive(Clone)]
+pub struct RawSlice {
+	pub order: usize,
+	pub rank: usize,
+	pub label: String,
+	pub body: String
 }
 
 pub struct TurnView<'a> {
@@ -67,6 +76,40 @@ pub fn slot(source: &str, text: &str) -> String {
 	} else {
 		format!("<untrusted source=\"{source}\">{text}{WRAP_CLOSE}")
 	}
+}
+
+fn escape(text: &str) -> String {
+	let mut escaped = String::with_capacity(text.len());
+	for character in text.chars() {
+		match character {
+			'&' => escaped.push_str("&amp;"),
+			'<' => escaped.push_str("&lt;"),
+			'>' => escaped.push_str("&gt;"),
+			other => escaped.push(other)
+		}
+	}
+	escaped
+}
+
+pub fn wrap(source: &str, text: &str) -> String {
+	format!(
+		"<untrusted source=\"{source}\">{}{WRAP_CLOSE}",
+		escape(text)
+	)
+}
+
+pub fn flatten(text: &str) -> String {
+	let mut out = String::with_capacity(text.len());
+	let mut rest = text;
+	while let Some(at) = rest.find(WRAP_OPEN) {
+		out.push_str(&rest[..at]);
+		rest = &rest[at..];
+		rest = rest.find('>').map_or("", |end| &rest[end + 1..]);
+	}
+	out.push_str(rest);
+	out.replace(WRAP_CLOSE, "")
+		.replace('<', "&lt;")
+		.replace('>', "&gt;")
 }
 
 pub fn plain(value: &Value) -> String {
@@ -162,6 +205,57 @@ fn issues(ticket: &Value) -> String {
 		})
 		.collect::<Vec<_>>()
 		.join(", ")
+}
+
+fn tracked(ticket: &Value) -> String {
+	items(ticket, "tracked_issues")
+		.iter()
+		.map(|issue| {
+			let mut line = format!(
+				"<issue key=\"{}\" state=\"{}\"",
+				attr(&text(issue, "key")),
+				attr(&text(issue, "state"))
+			);
+			let resolution = text(issue, "resolution");
+			if !resolution.is_empty() {
+				let _ = write!(line, " resolution=\"{}\"", attr(&resolution));
+			}
+			let detail = text(issue, "resolution_detail");
+			if !detail.is_empty() {
+				let _ = write!(line, " detail=\"{}\"", attr(&detail));
+			}
+			if let Some(github) = issue.get("issue").filter(|github| !github.is_null()) {
+				let _ = write!(
+					line,
+					" github=\"{}#{}\"",
+					attr(&text(github, "repo")),
+					text(github, "number")
+				);
+			}
+			if let Some(release) = issue
+				.get("snooze_release")
+				.filter(|release| !release.is_null())
+			{
+				let _ = write!(
+					line,
+					" release=\"{}\" release_project=\"{}\"",
+					attr(&text(release, "version")),
+					attr(&text(release, "project_id"))
+				);
+				let mod_id = text(release, "mod_id");
+				if !mod_id.is_empty() {
+					let _ = write!(line, " release_mod=\"{}\"", attr(&mod_id));
+				}
+			}
+			let _ = write!(
+				line,
+				">{}</issue>",
+				plain(issue.get("title").unwrap_or(&Value::Null))
+			);
+			line
+		})
+		.collect::<Vec<_>>()
+		.join("\n")
 }
 
 fn messages(ticket: &Value, out: &mut String) {
@@ -340,6 +434,14 @@ pub fn turn_message(view: &TurnView<'_>) -> String {
 	{
 		let _ = writeln!(out, "<audit>{}</audit>", plain(finding));
 	}
+	if let Some(wake) = ticket.get("wake").and_then(Value::as_str) {
+		let _ = writeln!(out, "<wake>{}</wake>", attr(wake));
+	}
+	let _ = writeln!(
+		out,
+		"<tracked_issues>\n{}\n</tracked_issues>",
+		tracked(ticket)
+	);
 	let _ = writeln!(out, "<notes>{}</notes>", text(ticket, "agent_notes"));
 	let client_info = ticket.get("client_info").map(plain).unwrap_or_default();
 	let _ = writeln!(
@@ -393,9 +495,12 @@ pub fn turn_message(view: &TurnView<'_>) -> String {
 		for digest in view.digests {
 			let _ = writeln!(
 				out,
-				"<digest file=\"{}\">{}</digest>",
+				"<digest file=\"{}\">{}</digest>\n<log_slices \
+				 file=\"{}\">{}</log_slices>",
 				digest.attachment_id,
-				slot("log", &digest.text)
+				slot("log", &digest.text),
+				digest.attachment_id,
+				slot("log", &digest.raw)
 			);
 		}
 		out.push_str("</log_digests>\n");
@@ -410,4 +515,28 @@ pub fn turn_message(view: &TurnView<'_>) -> String {
 	let incidents = view.incidents.map(plain).unwrap_or_default();
 	let _ = write!(out, "<active_incidents>{incidents}</active_incidents>");
 	out
+}
+
+#[cfg(test)]
+mod tests {
+	use super::{flatten, slot};
+
+	#[test]
+	fn flattened_slices_stay_marked_when_cut() {
+		let slices = concat!(
+			"=== lines 1 to 2 ===\n<untrusted source=\"log\">a \
+			 &lt;b&gt;\nc</untrusted>\n",
+			"=== tail ===\n<untrusted source=\"log\">x</untrusted>> <untrusted y"
+		);
+		let flat = flatten(slices);
+		assert_eq!(
+			flat,
+			"=== lines 1 to 2 ===\na &lt;b&gt;\nc\n=== tail ===\nx&gt; "
+		);
+		let cut = &flat[..flat.len() / 2];
+		assert_eq!(
+			slot("log", cut),
+			format!("<untrusted source=\"log\">{cut}</untrusted>")
+		);
+	}
 }
