@@ -3,7 +3,7 @@ use std::{fmt::Write, sync::Arc, time::Duration};
 use chrono::{DateTime, FixedOffset};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use tokio::time::{Instant, timeout_at};
+use tokio::time::{Instant, timeout, timeout_at};
 use uuid::Uuid;
 
 use crate::{
@@ -17,6 +17,13 @@ use crate::{
 };
 
 const TURN_LIMIT: Duration = Duration::from_secs(285);
+const TOOL_LIMIT: Duration = Duration::from_secs(90);
+const REPLY_RESERVE: Duration = Duration::from_secs(60);
+const MIN_TOOL_TIME: Duration = Duration::from_secs(5);
+const NO_TIME_NOTE: &str =
+	"There's no time left this turn for more lookups. Reply with what you have.";
+const SLOW_TOOL_NOTE: &str =
+	"That took too long and was stopped. Try something else, or reply with what you have.";
 const MAX_STEPS: usize = 40;
 const SCREENING_WAIT: Duration = Duration::from_secs(15);
 const OVER_BUDGET_CALLS: u32 = 2;
@@ -81,7 +88,22 @@ enum TurnError {
 	Stale,
 	HandedOff,
 	Balance,
+	SlowTools,
 	Failed(String)
+}
+
+enum Slow {
+	NoTime,
+	TimedOut
+}
+
+impl Slow {
+	fn note(&self) -> &'static str {
+		match self {
+			Self::NoTime => NO_TIME_NOTE,
+			Self::TimedOut => SLOW_TOOL_NOTE
+		}
+	}
 }
 
 #[derive(Debug, Deserialize)]
@@ -128,6 +150,8 @@ struct Turn<'a> {
 	wrote: bool,
 	handed: bool,
 	last_request: Option<(Model, Value, Instant)>,
+	tool_started: Option<Instant>,
+	tool_time: Duration,
 	/// Why the backend woke this ticket, such as "audit" for the daily check.
 	wake: Option<String>
 }
@@ -818,6 +842,28 @@ impl Turn<'_> {
 		})
 	}
 
+	async fn timed<T>(&mut self, work: impl Future<Output = T>) -> Result<T, Slow> {
+		let limit = self
+			.deadline
+			.saturating_duration_since(Instant::now())
+			.saturating_sub(REPLY_RESERVE)
+			.min(TOOL_LIMIT);
+		if limit < MIN_TOOL_TIME {
+			return Err(Slow::NoTime);
+		}
+		let started = Instant::now();
+		self.tool_started = Some(started);
+		let done = timeout(limit, work).await;
+		self.tool_started = None;
+		self.tool_time += started.elapsed();
+		done.map_err(|_| Slow::TimedOut)
+	}
+
+	fn slow_tools(&self) -> bool {
+		let running = self.tool_started.map_or(Duration::ZERO, |at| at.elapsed());
+		self.tool_started.is_some() || (self.tool_time + running) * 2 >= TURN_LIMIT
+	}
+
 	fn use_opus(&self, model: &mut Model) -> (String, bool) {
 		if *model == Model::Opus {
 			return ("This turn is already on Opus.".to_owned(), false);
@@ -859,48 +905,55 @@ impl Turn<'_> {
 			if self.used_tokens >= self.budget_tokens {
 				return Ok(tool_result(&id, BUDGET_NOTE, true));
 			}
+			let agent = self.agent;
 			let text =
 				|key: &str| input.get(key).and_then(Value::as_str).unwrap_or_default();
-			let repos = &self.agent.repos;
+			let repos = &agent.repos;
 			let jar = || Source {
 				project: text("mod"),
 				mc_version: input.get("mc_version").and_then(Value::as_str),
 				loader: input.get("loader").and_then(Value::as_str),
 				version: input.get("version").and_then(Value::as_str)
 			};
-			let result = match name.as_str() {
-				"search_code" =>
-					repos
-						.search(
-							text("repo"),
-							text("q"),
-							input.get("path").and_then(Value::as_str)
-						)
-						.await,
-				"find_files" => repos.find(text("repo"), text("name")).await,
-				"read_code" =>
-					repos
-						.read(
-							text("repo"),
-							text("path"),
-							input.get("from").and_then(Value::as_u64),
-							input.get("to").and_then(Value::as_u64)
-						)
-						.await,
-				"read_spark" => spark::read(&self.agent.http, text("url")).await,
-				"search_sentry" => self.agent.sentry.search(text("query")).await,
-				"read_sentry_issue" => self.agent.sentry.read(text("issue_id")).await,
-				"inspect_mod" => self.agent.mods.inspect(&jar()).await,
-				"read_mod_file" =>
-					self.agent
-						.mods
-						.read(
-							&jar(),
-							text("path"),
-							input.get("from").and_then(Value::as_u64)
-						)
-						.await,
-				_ => self.agent.mods.decompile(&jar(), text("class")).await
+			let work = async {
+				match name.as_str() {
+					"search_code" =>
+						repos
+							.search(
+								text("repo"),
+								text("q"),
+								input.get("path").and_then(Value::as_str)
+							)
+							.await,
+					"find_files" => repos.find(text("repo"), text("name")).await,
+					"read_code" =>
+						repos
+							.read(
+								text("repo"),
+								text("path"),
+								input.get("from").and_then(Value::as_u64),
+								input.get("to").and_then(Value::as_u64)
+							)
+							.await,
+					"read_spark" => spark::read(&agent.http, text("url")).await,
+					"search_sentry" => agent.sentry.search(text("query")).await,
+					"read_sentry_issue" => agent.sentry.read(text("issue_id")).await,
+					"inspect_mod" => agent.mods.inspect(&jar()).await,
+					"read_mod_file" =>
+						agent
+							.mods
+							.read(
+								&jar(),
+								text("path"),
+								input.get("from").and_then(Value::as_u64)
+							)
+							.await,
+					_ => agent.mods.decompile(&jar(), text("class")).await
+				}
+			};
+			let result = match self.timed(work).await {
+				Ok(result) => result,
+				Err(slow) => return Ok(tool_result(&id, slow.note(), true))
 			};
 			let source = match name.as_str() {
 				"search_code" | "find_files" | "read_code" => "github",
@@ -933,7 +986,16 @@ impl Turn<'_> {
 				true
 			));
 		}
-		match self.agent.backend.call(route.tool, route.arguments).await {
+		let agent = self.agent;
+		let called = if route.kind == Kind::Read {
+			match self.timed(agent.backend.call(route.tool, route.arguments)).await {
+				Ok(called) => called,
+				Err(slow) => return Ok(tool_result(&id, slow.note(), true))
+			}
+		} else {
+			agent.backend.call(route.tool, route.arguments).await
+		};
+		match called {
 			Ok(value) => {
 				match route.kind {
 					Kind::Reply => self.note_reply(&value),
@@ -1113,12 +1175,24 @@ impl Turn<'_> {
 	}
 
 	async fn end(&self, outcome: Outcome) {
-		let body = json!({
-			"outcome": outcome.as_str(),
-			"model": self.highest.map(Model::id),
-			"main_model": self.ran_model.id(),
-			"prompt_version": self.prompt_version
-		});
+		self.end_with(json!({ "outcome": outcome.as_str() })).await;
+	}
+
+	async fn end_slow(&self) {
+		self.end_with(json!({
+			"outcome": Outcome::Error.as_str(),
+			"screening_error": true,
+			"detail": "The turn ran out of time waiting on slow tools."
+		}))
+		.await;
+	}
+
+	async fn end_with(&self, mut body: Value) {
+		if let Some(fields) = body.as_object_mut() {
+			fields.insert("model".to_owned(), json!(self.highest.map(Model::id)));
+			fields.insert("main_model".to_owned(), json!(self.ran_model.id()));
+			fields.insert("prompt_version".to_owned(), json!(self.prompt_version));
+		}
 		let ended = self
 			.agent
 			.backend
@@ -1246,6 +1320,8 @@ pub async fn run(
 		wrote: false,
 		handed: false,
 		last_request: None,
+		tool_started: None,
+		tool_time: Duration::ZERO,
 		wake
 	};
 	tracing::info!(
@@ -1265,6 +1341,7 @@ pub async fn run(
 	} else if agent.anthropic.has_key(&turn.key_ref) {
 		match timeout_at(turn.deadline, turn.body()).await {
 			Ok(result) => result,
+			Err(_) if turn.slow_tools() => Err(TurnError::SlowTools),
 			Err(_) => Err(TurnError::Failed("the turn ran over its time".to_owned()))
 		}
 	} else {
@@ -1300,6 +1377,11 @@ pub async fn run(
 		Err(TurnError::Balance) => {
 			tracing::warn!(ticket = %ticket_id, "out of credit");
 			turn.end(Outcome::Error).await;
+			Disposition::Failed
+		}
+		Err(TurnError::SlowTools) => {
+			tracing::warn!(ticket = %ticket_id, "the turn ran over its time waiting on tools");
+			turn.end_slow().await;
 			Disposition::Failed
 		}
 		Err(TurnError::Failed(reason)) => {
