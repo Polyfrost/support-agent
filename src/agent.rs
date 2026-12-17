@@ -55,7 +55,63 @@ fn field<'a>(value: &'a Value, key: &str) -> &'a str {
 	value.get(key).and_then(Value::as_str).unwrap_or_default()
 }
 
-fn index(articles: Option<&Value>, macros: Option<&Value>) -> String {
+fn list<'a>(value: Option<&'a Value>, key: &str) -> &'a [Value] {
+	value
+		.and_then(|value| value.get(key))
+		.and_then(Value::as_array)
+		.map_or(&[], Vec::as_slice)
+}
+
+fn catalog(projects: Option<&Value>) -> Vec<String> {
+	let mut sections = Vec::new();
+	let mut rows: Vec<String> = list(projects, "projects")
+		.iter()
+		.map(|project| {
+			let repo = field(project, "github_repo");
+			let bundles = if project.get("in_oneclient_bundles").and_then(Value::as_bool)
+				== Some(true)
+			{
+				" | OneClient bundles"
+			} else {
+				""
+			};
+			format!(
+				"- {} | {} | {} | {}{bundles}",
+				field(project, "id"),
+				field(project, "slug"),
+				field(project, "name"),
+				if repo.is_empty() { "none" } else { repo }
+			)
+		})
+		.collect();
+	rows.sort_by_key(|row| row.split(" | ").nth(2).map(str::to_lowercase));
+	if !rows.is_empty() {
+		sections.push(format!(
+			"# Projects\n\nid | slug | name | GitHub repo. Use the id in project_ids, \
+			 release_notes, add_release_watch and snooze_release.\n\n{}",
+			rows.join("\n")
+		));
+	}
+	let repos: Vec<String> = list(projects, "repos")
+		.iter()
+		.filter_map(Value::as_str)
+		.map(|repo| format!("- {repo}"))
+		.collect();
+	if !repos.is_empty() {
+		sections.push(format!(
+			"# Issue repos\n\nsearch_issues, file_issue and link_issue only work in \
+			 these repos:\n\n{}",
+			repos.join("\n")
+		));
+	}
+	sections
+}
+
+fn index(
+	articles: Option<&Value>,
+	macros: Option<&Value>,
+	projects: Option<&Value>
+) -> String {
 	let rows = |value: Option<&Value>, name: &str, keep_stale: bool| -> Vec<String> {
 		let mut rows: Vec<String> = value
 			.map(entries)
@@ -78,7 +134,7 @@ fn index(articles: Option<&Value>, macros: Option<&Value>) -> String {
 		rows.sort();
 		rows
 	};
-	let mut sections = Vec::new();
+	let mut sections = catalog(projects);
 	let articles = rows(articles, "title", true);
 	if !articles.is_empty() {
 		sections.push(format!(
@@ -285,16 +341,21 @@ impl Agent {
 			.call("support_agent_macros", json!({}))
 			.await
 			.ok();
-		if articles.is_none() && macros.is_none() {
+		let projects = self
+			.backend
+			.call("support_agent_projects", json!({}))
+			.await
+			.ok();
+		if articles.is_none() && macros.is_none() && projects.is_none() {
 			return;
 		}
-		let fresh = index(articles.as_ref(), macros.as_ref());
+		let fresh = index(articles.as_ref(), macros.as_ref(), projects.as_ref());
 		if let Ok(mut library) = self.library.write()
 			&& *library != fresh
 		{
 			tracing::info!(
 				bytes = fresh.len(),
-				"the Knowledgebase and macro index changed"
+				"the project, Knowledgebase and macro index changed"
 			);
 			*library = fresh;
 		}

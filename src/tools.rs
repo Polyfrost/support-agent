@@ -36,6 +36,7 @@ pub const BACKEND_TOOLS: &[&str] = &[
 	"support_agent_macros",
 	"get_support_agent_macro",
 	"support_agent_release_notes",
+	"support_agent_projects",
 	"support_agent_search_issues",
 	"support_agent_issues",
 	"support_agent_findings",
@@ -432,7 +433,14 @@ pub fn definitions() -> Value {
 					"resolution": {"type": "string", "enum": resolutions},
 					"resolution_detail": {"type": "string", "description": "Needed with third_party_mod: the mod's name."},
 					"snoozed_until": {"type": "string", "description": "RFC 3339 time for an on_hold snooze."},
-					"snooze_release": {"type": "object", "description": "Snooze until a release reaches the player."}
+					"snooze_release": object(
+						&json!({
+							"project_id": {"type": "string", "description": "The project's id."},
+							"mod_id": {"type": "string", "description": "For the OneClient bundles project: the bundled mod."},
+							"version": {"type": "string", "description": "The version with the fix."}
+						}),
+						&["project_id", "version"]
+					)
 				}),
 				&[]
 			)
@@ -465,7 +473,10 @@ pub fn definitions() -> Value {
 		tool(
 			"remove_release_watch",
 			"Remove a release watch from this ticket.",
-			object(&json!({"watch_id": {"type": "string"}}), &["watch_id"])
+			object(
+				&json!({"watch_id": {"type": "string", "description": "The watch's id from <release_watches>."}}),
+				&["watch_id"]
+			)
 		),
 		tool(
 			"join_incident",
