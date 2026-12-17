@@ -171,6 +171,7 @@ struct Turn<'a> {
 	highest: Option<Model>,
 	delivery: Option<String>,
 	wrote: bool,
+	notes_written: bool,
 	handed: bool,
 	last_request: Option<(Model, Value, Instant)>,
 	tool_started: Option<Instant>,
@@ -1157,6 +1158,9 @@ impl Turn<'_> {
 					Kind::Write => self.wrote = true,
 					Kind::Read => {}
 				}
+				if name == "update_ticket" && is_set(&input, "agent_notes") {
+					self.notes_written = true;
+				}
 				Ok(tool_result(&id, &content_text(&value), false))
 			}
 			Err(CallFailure::Missing(_)) => Ok(tool_result(
@@ -1245,8 +1249,17 @@ impl Turn<'_> {
 				results.push(json!({ "type": "text", "text": BUDGET_NOTE }));
 				budget_noted = true;
 			}
+			let wrapped_up = self.delivery.is_some()
+				&& self.notes_written
+				&& calls.iter().all(|call| {
+					matches!(
+						render::text(call, "name").as_str(),
+						"reply" | "update_ticket" | "add_note"
+					)
+				})
+				&& results.iter().all(|result| !is_set(result, "is_error"));
 			messages.push(json!({ "role": "user", "content": results }));
-			if self.handed {
+			if self.handed || wrapped_up {
 				break;
 			}
 		}
@@ -1502,6 +1515,7 @@ pub async fn run(
 		highest: None,
 		delivery: None,
 		wrote: false,
+		notes_written: false,
 		handed: false,
 		last_request: None,
 		tool_started: None,
