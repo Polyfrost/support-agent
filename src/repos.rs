@@ -11,7 +11,7 @@ use std::{
 use reqwest::{Client, StatusCode, header};
 use serde_json::Value;
 use tokio::{
-	io::AsyncReadExt,
+	io::{AsyncBufReadExt, AsyncReadExt, BufReader},
 	process::Command,
 	sync::{Mutex, OwnedMutexGuard, Semaphore, watch},
 	task,
@@ -107,7 +107,7 @@ struct Output {
 	cut: bool
 }
 
-async fn git(cwd: &Path, args: &[&str], limit: Duration) -> Result<Output, String> {
+fn git_command(cwd: &Path, args: &[&str]) -> Command {
 	let mut command = Command::new("git");
 	// No credential helper or prompt: only public repos, and the server's own
 	// credentials never leak in.
@@ -122,6 +122,79 @@ async fn git(cwd: &Path, args: &[&str], limit: Duration) -> Result<Output, Strin
 		.stdout(Stdio::piped())
 		.stderr(Stdio::piped())
 		.kill_on_drop(true);
+	command
+}
+
+struct Lines {
+	kept: Vec<String>,
+	last: u64,
+	more: bool,
+	cut: bool
+}
+
+async fn git_lines(
+	cwd: &Path,
+	args: &[&str],
+	from: u64,
+	to: u64
+) -> Result<Lines, String> {
+	let mut command = git_command(cwd, args);
+	command.stderr(Stdio::null());
+	let run = async move {
+		let mut child = command.spawn()?;
+		let stdout = child
+			.stdout
+			.take()
+			.ok_or_else(|| std::io::Error::other("git's output isn't piped"))?;
+		let mut reader = BufReader::new(stdout.take(OUTPUT_CAP as u64));
+		let mut lines = Lines {
+			kept: Vec::new(),
+			last: 0,
+			more: false,
+			cut: false
+		};
+		let mut read = 0;
+		let mut line = Vec::new();
+		loop {
+			line.clear();
+			let size = reader.read_until(b'\n', &mut line).await?;
+			if size == 0 {
+				break;
+			}
+			read += size;
+			if lines.last >= to {
+				lines.more = true;
+				break;
+			}
+			lines.last += 1;
+			if lines.last >= from {
+				let text = String::from_utf8_lossy(&line);
+				lines.kept.push(format!(
+					"{}: {}",
+					lines.last,
+					clip(text.trim_end_matches(['\n', '\r']))
+				));
+			}
+		}
+		lines.cut = !lines.more && read >= OUTPUT_CAP;
+		if lines.more || lines.cut {
+			let _ = child.start_kill();
+		}
+		let status = child.wait().await?;
+		Ok((status, lines))
+	};
+	let (status, lines) = timeout(GIT_LIMIT, run)
+		.await
+		.map_err(|_| "git took too long".to_owned())?
+		.map_err(|error: std::io::Error| format!("couldn't run git: {error}"))?;
+	if !status.success() && !lines.more && !lines.cut {
+		return Err("git failed".to_owned());
+	}
+	Ok(lines)
+}
+
+async fn git(cwd: &Path, args: &[&str], limit: Duration) -> Result<Output, String> {
+	let mut command = git_command(cwd, args);
 	let run = async move {
 		let mut child = command.spawn()?;
 		let (Some(stdout), Some(stderr)) = (child.stdout.take(), child.stderr.take())
@@ -508,35 +581,32 @@ impl Repos {
 	) -> Result<String, String> {
 		let (dir, _held) = self.checkout(repo).await?;
 		// `git show` reads from the commit, so a path can't reach outside the repo.
-		let Output { text, cut } = git(
-			&dir,
-			&["show", &format!("HEAD:{}", path.trim_start_matches('/'))],
-			GIT_LIMIT
-		)
-		.await
-		.map_err(|_| format!("{path} isn't a file in {repo}"))?;
-		let total = text.lines().count() as u64;
 		let from = from.unwrap_or(1).max(1);
 		let to = to
 			.unwrap_or(from + READ_LINES - 1)
-			.min(from + READ_LINES - 1)
-			.min(total);
-		let usize_of = |value: u64| usize::try_from(value).unwrap_or(usize::MAX);
-		let body: Vec<String> = text
-			.lines()
-			.enumerate()
-			.skip(usize_of(from - 1))
-			.take(usize_of(to.saturating_sub(from) + 1))
-			.map(|(at, line)| format!("{}: {}", at + 1, clip(line)))
-			.collect();
-		let of = if cut {
-			format!("at least {total} (only the first 4 MiB of the file is read)")
+			.min(from + READ_LINES - 1);
+		let lines = git_lines(
+			&dir,
+			&["show", &format!("HEAD:{}", path.trim_start_matches('/'))],
+			from,
+			to
+		)
+		.await
+		.map_err(|_| format!("{path} isn't a file in {repo}"))?;
+		let shown = to.min(lines.last);
+		let of = if lines.more {
+			format!("; the file goes on, read from line {} for more", shown + 1)
+		} else if lines.cut {
+			format!(
+				" of at least {} (only the first 4 MiB of the file is read)",
+				lines.last
+			)
 		} else {
-			total.to_string()
+			format!(" of {}", lines.last)
 		};
 		Ok(format!(
-			"{path}, lines {from} to {to} of {of}\n{}",
-			body.join("\n")
+			"{path}, lines {from} to {shown}{of}\n{}",
+			lines.kept.join("\n")
 		))
 	}
 
