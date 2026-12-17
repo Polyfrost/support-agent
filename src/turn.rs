@@ -838,25 +838,18 @@ impl Turn<'_> {
 		}
 	}
 
-	fn effort(&self, model: Model, ticket: &Value, digests: &[Digest]) -> String {
+	fn effort(&self, model: Model, ticket: &Value) -> String {
 		match model {
 			Model::Opus => self.agent.config.opus_effort.clone(),
 			Model::Haiku => "low".to_owned(),
 			Model::Sonnet => {
-				let evidence = !digests.is_empty()
-					|| is_set(ticket, "log_summary")
-					|| items(ticket, "attachments").iter().any(|file| {
-						matches!(
-							render::text(file, "kind").as_str(),
-							"log" | "crash_report"
-						)
-					});
-				let waiting =
-					is_set(ticket, "escalated_at") || is_set(ticket, "incident");
-				if evidence && !waiting {
-					"medium"
-				} else {
+				let waiting = is_set(ticket, "escalated_at")
+					|| is_set(ticket, "incident")
+					|| self.audit_only();
+				if waiting {
 					"low"
+				} else {
+					"medium"
 				}
 				.to_owned()
 			}
@@ -1128,7 +1121,7 @@ impl Turn<'_> {
 				}
 				self.over_budget_calls += 1;
 			}
-			let effort = self.effort(model, ticket, digests);
+			let effort = self.effort(model, ticket);
 			let body = Self::request(model, &effort, &system, &tools, &messages);
 			let started = Instant::now();
 			let message = self.model(model, &body).await?;
