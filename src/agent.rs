@@ -205,15 +205,16 @@ impl Agent {
 			.filter(|name| !name.is_empty())
 			.unwrap_or(DEFAULT_PERSONA);
 		let own = self.config.personas.get(name);
-		let fallback = self.config.personas.get(DEFAULT_PERSONA);
+		if own.is_none() && !self.config.personas.is_empty() {
+			tracing::warn!(
+				persona = name,
+				"the personas file has no entry for this persona, so it gets the built-in style and no examples"
+			);
+		}
 		let rules = own
 			.and_then(|persona| persona.rules.as_deref())
-			.or_else(|| fallback.and_then(|persona| persona.rules.as_deref()))
 			.unwrap_or(DEFAULT_STYLE);
-		let examples = own
-			.filter(|persona| !persona.examples.is_empty())
-			.or(fallback)
-			.map_or(&[][..], |persona| persona.examples.as_slice());
+		let examples = own.map_or(&[][..], |persona| persona.examples.as_slice());
 		let style = own.map_or("", |persona| persona.style.as_str());
 		let persona = PERSONA
 			.trim_end()
