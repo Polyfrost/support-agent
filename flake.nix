@@ -34,6 +34,7 @@
                         filter =
                             path: type:
                             (lib.hasInfix "/src/prompts/" path && lib.hasSuffix ".txt" path)
+                            || lib.hasInfix "/tests/fixtures/" path
                             || craneLib.filterCargoSources path type;
                         name = "source";
                     };
