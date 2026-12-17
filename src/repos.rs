@@ -38,6 +38,10 @@ const OUTPUT_CAP: usize = 4 * 1024 * 1024;
 const ERROR_CAP: u64 = 16 * 1024;
 const MAX_CLONES: usize = 2;
 const MAX_CACHE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+#[cfg(windows)]
+const NO_CONFIG: &str = "NUL";
+#[cfg(not(windows))]
+const NO_CONFIG: &str = "/dev/null";
 
 /// Shallow clones of public GitHub repos for the code tools. A repo is cloned
 /// on first use and fetched again on use once it's older than `FRESH`; ones
@@ -111,6 +115,8 @@ async fn git(cwd: &Path, args: &[&str], limit: Duration) -> Result<Output, Strin
 		.args(["-c", "credential.helper=", "-c", "core.askPass="])
 		.args(args)
 		.current_dir(cwd)
+		.env("GIT_CONFIG_GLOBAL", NO_CONFIG)
+		.env("GIT_CONFIG_NOSYSTEM", "1")
 		.env("GIT_TERMINAL_PROMPT", "0")
 		.stdin(Stdio::null())
 		.stdout(Stdio::piped())
