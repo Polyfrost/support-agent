@@ -1208,9 +1208,9 @@ fn report(id: &str, data: &[u8]) -> Result<String, String> {
 	));
 	// Sampler mode 1 is allocation, 2 is lock contention: neither measures CPU
 	// time.
-	let mode = meta.int(15).unwrap_or(0);
-	let not_cpu = mode != 0;
-	match mode {
+	let sampler = meta.int(15).unwrap_or(0);
+	let not_cpu = sampler != 0;
+	match sampler {
 		0 => {}
 		1 => capture.push(
 			"ALLOCATION profile: every % below is bytes allocated, not time".to_owned()
