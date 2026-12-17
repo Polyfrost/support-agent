@@ -449,9 +449,8 @@ pub fn definitions() -> Value {
 			"File a bug as a GitHub issue in a project's repo. Issues are public: no \
 			 names, IDs, server addresses or chat lines, and quote logs only from the \
 			 redacted text. Write in English and describe the problem without proposing \
-			 a fix. Filing doesn't resolve the ticket: set the tracked issue to \
-			 waiting_release with snooze_release once you know which release has the \
-			 fix.",
+			 a fix. Once it's filed, mark the tracked issue done as bug_filed; a draft \
+			 isn't filed yet.",
 			object(
 				&json!({
 					"repo": {"type": "string", "description": "owner/name."},
