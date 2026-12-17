@@ -270,6 +270,13 @@ impl Backend {
 		self.peer().await.map(|(_, tools)| tools)
 	}
 
+	pub async fn offered(&self) -> Option<HashSet<String>> {
+		if let Some(stub) = &self.stub {
+			return Some(stub.tools().clone());
+		}
+		self.peer().await.ok().map(|(_, tools)| tools)
+	}
+
 	pub fn note_denied(&self) {
 		if let Ok(mut relisted) = self.relisted.lock() {
 			if relisted.is_some_and(|at| at.elapsed() < RELIST_GAP) {

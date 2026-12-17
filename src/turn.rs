@@ -864,10 +864,10 @@ impl Turn<'_> {
 	}
 
 	fn request(
-		&self,
 		model: Model,
 		effort: &str,
 		system: &Value,
+		tools: &Value,
 		messages: &[Value]
 	) -> Value {
 		let mut body = json!({
@@ -877,7 +877,7 @@ impl Turn<'_> {
 			"output_config": { "effort": effort },
 			"cache_control": { "type": "ephemeral" },
 			"system": system,
-			"tools": self.agent.tools(),
+			"tools": tools,
 			"messages": messages
 		});
 		if model.has_fallbacks() {
@@ -1116,6 +1116,7 @@ impl Turn<'_> {
 				self.link_approval_timeout_secs,
 				&latest_player_words(ticket)
 			);
+		let tools = self.agent.tools().await;
 		let mut messages =
 			vec![json!({ "role": "user", "content": render::turn_message(&view) })];
 		let mut budget_noted = false;
@@ -1128,7 +1129,7 @@ impl Turn<'_> {
 				self.over_budget_calls += 1;
 			}
 			let effort = self.effort(model, ticket, digests);
-			let body = self.request(model, &effort, &system, &messages);
+			let body = Self::request(model, &effort, &system, &tools, &messages);
 			let started = Instant::now();
 			let message = self.model(model, &body).await?;
 			self.last_request = Some((model, body, started));

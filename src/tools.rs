@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
@@ -51,6 +53,50 @@ pub const BACKEND_TOOLS: &[&str] = &[
 	"support_agent_incident_candidate",
 	"support_agent_kb_gap"
 ];
+
+const ROUTED: &[(&str, &str)] = &[
+	("read_log", "support_agent_attachment_text"),
+	("search_articles", "support_agent_articles"),
+	("list_macros", "support_agent_macros"),
+	("read_macro", "get_support_agent_macro"),
+	("release_notes", "support_agent_release_notes"),
+	("search_issues", "support_agent_search_issues"),
+	("track_issues", "support_agent_issues"),
+	("search_findings", "support_agent_findings"),
+	("read_findings", "support_agent_findings"),
+	("write_findings", "support_agent_write_findings"),
+	("reply", "support_agent_reply"),
+	("add_note", "support_agent_note"),
+	("update_ticket", "update_support_agent_ticket"),
+	("request_files", "support_agent_requests"),
+	("add_release_watch", "support_agent_add_release_watch"),
+	("remove_release_watch", "support_agent_remove_release_watch"),
+	("join_incident", "support_agent_join_incident"),
+	("escalate", "support_agent_escalate"),
+	("file_issue", "support_agent_file_issue"),
+	("link_issue", "support_agent_link_issue"),
+	("hand_off", "support_agent_handoff"),
+	("report_incident_candidate", "support_agent_incident_candidate"),
+	("record_kb_gap", "support_agent_kb_gap")
+];
+
+pub fn offered(definitions: &Value, backend: &HashSet<String>) -> Value {
+	let Some(all) = definitions.as_array() else {
+		return definitions.clone();
+	};
+	Value::Array(
+		all.iter()
+			.filter(|tool| {
+				let name = tool.get("name").and_then(Value::as_str).unwrap_or_default();
+				ROUTED
+					.iter()
+					.find(|(model, _)| *model == name)
+					.is_none_or(|(_, route)| backend.contains(*route))
+			})
+			.cloned()
+			.collect()
+	)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {

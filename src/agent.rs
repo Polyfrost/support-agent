@@ -183,7 +183,12 @@ impl Agent {
 		}
 	}
 
-	pub fn tools(&self) -> &Value { &self.tools }
+	pub async fn tools(&self) -> Value {
+		match self.backend.offered().await {
+			Some(offered) => tools::offered(&self.tools, &offered),
+			None => self.tools.clone()
+		}
+	}
 
 	pub fn system_blocks(
 		&self,
