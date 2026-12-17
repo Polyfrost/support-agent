@@ -345,7 +345,8 @@ pub fn definitions() -> Value {
 					"content": {"type": "string", "description": "The reply, at most 4,000 characters."},
 					"macro_id": {"type": "string", "description": "The macro this reply uses, if any."},
 					"article_id": {"type": "string", "description": "The Knowledgebase article this reply answers from, if any. The player sees it as a card under the reply."},
-					"broken_promise": {"type": "string", "description": BROKEN_PROMISE}
+					"broken_promise": {"type": "string", "description": BROKEN_PROMISE},
+					"offers_fix": {"type": "boolean", "description": "True when the reply gives the player a fix or a step that should solve the problem. On Discord the player then gets It's fixed and I fixed it myself buttons. False or left out for questions, requests and everything else."}
 				}),
 				&["content"]
 			)
@@ -623,7 +624,7 @@ pub fn route(name: &str, input: &Value, ticket_id: Uuid, turn_id: Uuid) -> Optio
 			"support_agent_reply",
 			ticket_id,
 			turn_id,
-			pick(input, &["content", "macro_id", "article_id"]),
+			pick(input, &["content", "macro_id", "article_id", "offers_fix"]),
 			Kind::Reply
 		),
 		"add_note" => ticket_write(
