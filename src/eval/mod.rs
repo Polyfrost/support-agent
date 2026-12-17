@@ -305,6 +305,7 @@ fn eval_config() -> Result<Config, String> {
 		opus_effort: config::opus_effort().map_err(|error| error.to_string())?,
 		keepalive: false,
 		work_poll: Duration::from_secs(300),
+		down_poll: Duration::from_secs(20),
 		shutdown_grace: Duration::from_secs(0),
 		tickets: None,
 		repos_dir: PathBuf::from(

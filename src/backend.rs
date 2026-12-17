@@ -1,7 +1,11 @@
 use std::{
 	collections::{HashMap, HashSet},
-	sync::{Arc, Mutex as StdMutex},
-	time::Duration
+	sync::{
+		Arc,
+		Mutex as StdMutex,
+		atomic::{AtomicBool, Ordering}
+	},
+	time::{Duration, Instant}
 };
 
 use reqwest::{
@@ -33,6 +37,15 @@ pub const RUN_HEADER: &str = "x-agent-run";
 const NO_TOOL: &str = "There is no tool named";
 const RECONNECT_WAITS: [Duration; 2] = [Duration::from_secs(2), Duration::from_secs(15)];
 const MAX_RESPONSE: usize = 32 * 1024 * 1024;
+const RELIST_GAP: Duration = Duration::from_secs(30);
+pub const REQUIRED_TOOLS: &[&str] = &[
+	"start_support_agent_turn",
+	"end_support_agent_turn",
+	"get_support_agent_ticket",
+	"support_agent_reply"
+];
+pub const TOKEN_HINT: &str = "give the worker's API token the support_agent scope and the \
+	 SUPPORT_AGENT permission, then restart the worker";
 
 #[derive(Debug, Clone)]
 pub struct ToolError {
@@ -91,7 +104,33 @@ pub struct Backend {
 	headers: HashMap<HeaderName, HeaderValue>,
 	session: Mutex<Option<Session>>,
 	missing: StdMutex<HashSet<String>>,
-	stub: Option<Arc<dyn Stub>>
+	stub: Option<Arc<dyn Stub>>,
+	stale: AtomicBool,
+	relisted: StdMutex<Option<Instant>>
+}
+
+pub fn lacking(tools: &HashSet<String>) -> Vec<&'static str> {
+	REQUIRED_TOOLS
+		.iter()
+		.copied()
+		.filter(|tool| !tools.contains(*tool))
+		.collect()
+}
+
+pub fn refused(error: &str) -> bool {
+	["Auth required", "Insufficient scope", "401", "403"]
+		.iter()
+		.any(|sign| error.contains(sign))
+}
+
+async fn list(peer: &Peer<RoleClient>) -> Result<HashSet<String>, String> {
+	Ok(peer
+		.list_all_tools()
+		.await
+		.map_err(|error| error.to_string())?
+		.into_iter()
+		.map(|tool| tool.name.to_string())
+		.collect())
 }
 
 fn header_value(value: &str) -> Result<HeaderValue, String> {
@@ -147,7 +186,9 @@ impl Backend {
 			headers,
 			session: Mutex::new(None),
 			missing: StdMutex::new(HashSet::new()),
-			stub: None
+			stub: None,
+			stale: AtomicBool::new(false),
+			relisted: StdMutex::new(None)
 		})
 	}
 
@@ -158,7 +199,25 @@ impl Backend {
 			headers: HashMap::new(),
 			session: Mutex::new(None),
 			missing: StdMutex::new(HashSet::new()),
-			stub: Some(stub)
+			stub: Some(stub),
+			stale: AtomicBool::new(false),
+			relisted: StdMutex::new(None)
+		}
+	}
+
+	fn listed(&self, tools: &HashSet<String>) {
+		if let Ok(mut missing) = self.missing.lock() {
+			missing.retain(|name| !tools.contains(name));
+		}
+		let lacking = lacking(tools);
+		if lacking.is_empty() {
+			tracing::debug!(tools = tools.len(), "read the support MCP tool list");
+		} else {
+			tracing::error!(
+				tools = tools.len(),
+				missing = lacking.join(", "),
+				"the backend doesn't offer the agent tools to this token: {TOKEN_HINT}"
+			);
 		}
 	}
 
@@ -169,20 +228,30 @@ impl Backend {
 		let transport =
 			StreamableHttpClientTransport::with_client(self.http.clone(), config);
 		let service = ().serve(transport).await.map_err(|error| error.to_string())?;
-		let tools = service
-			.peer()
-			.list_all_tools()
-			.await
-			.map_err(|error| error.to_string())?
-			.into_iter()
-			.map(|tool| tool.name.to_string())
-			.collect::<HashSet<_>>();
+		let tools = list(service.peer()).await?;
 		tracing::info!(tools = tools.len(), "connected to the support MCP server");
+		self.listed(&tools);
 		Ok(Session { service, tools })
 	}
 
 	async fn peer(&self) -> Result<(Peer<RoleClient>, HashSet<String>), String> {
 		let mut session = self.session.lock().await;
+		if self.stale.swap(false, Ordering::Relaxed)
+			&& let Some(current) = session.as_mut()
+		{
+			match list(current.service.peer()).await {
+				Ok(tools) => {
+					self.listed(&tools);
+					current.tools = tools;
+				}
+				Err(error) => {
+					tracing::warn!(%error, "couldn't read the MCP tool list again, reconnecting");
+					if let Some(old) = session.take() {
+						let _ = old.service.cancel().await;
+					}
+				}
+			}
+		}
 		if session.is_none() {
 			*session = Some(self.connect().await?);
 		}
@@ -190,17 +259,38 @@ impl Backend {
 		Ok((session.service.peer().clone(), session.tools.clone()))
 	}
 
+	pub async fn relist(&self) -> Result<HashSet<String>, String> {
+		if let Some(stub) = &self.stub {
+			return Ok(stub.tools().clone());
+		}
+		if let Ok(mut relisted) = self.relisted.lock() {
+			*relisted = Some(Instant::now());
+		}
+		self.stale.store(true, Ordering::Relaxed);
+		self.peer().await.map(|(_, tools)| tools)
+	}
+
+	pub async fn offered(&self) -> Option<HashSet<String>> {
+		if let Some(stub) = &self.stub {
+			return Some(stub.tools().clone());
+		}
+		self.peer().await.ok().map(|(_, tools)| tools)
+	}
+
+	pub fn note_denied(&self) {
+		if let Ok(mut relisted) = self.relisted.lock() {
+			if relisted.is_some_and(|at| at.elapsed() < RELIST_GAP) {
+				return;
+			}
+			*relisted = Some(Instant::now());
+		}
+		self.stale.store(true, Ordering::Relaxed);
+	}
+
 	async fn reset(&self) {
 		if let Some(session) = self.session.lock().await.take() {
 			let _ = session.service.cancel().await;
 		}
-	}
-
-	pub async fn ensure_connected(&self) -> Result<(), String> {
-		if self.stub.is_some() {
-			return Ok(());
-		}
-		self.peer().await.map(|_| ())
 	}
 
 	pub async fn has_tool(&self, name: &str) -> bool {
@@ -270,7 +360,11 @@ impl Backend {
 				Ok(result) => {
 					let text = text_of(&result);
 					if result.is_error == Some(true) {
-						return Err(CallFailure::Tool(tool_error(text)));
+						let error = tool_error(text);
+						if matches!(error.status, 401 | 403) {
+							self.note_denied();
+						}
+						return Err(CallFailure::Tool(error));
 					}
 					return Ok(serde_json::from_str(&text).unwrap_or(Value::String(text)));
 				}

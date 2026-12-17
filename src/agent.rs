@@ -25,8 +25,8 @@ use crate::{
 	tools
 };
 
-pub const PROMPT_VERSION: &str = "agent-v4-2026-12-17";
-const PREVIOUS_PROMPT_VERSION: &str = "agent-v3-2026-12-11";
+pub const PROMPT_VERSION: &str = "agent-v5-2026-12-17";
+const PREVIOUS_PROMPT_VERSION: &str = "agent-v4-2026-12-17";
 const SYSTEM: &str = include_str!("prompts/system.txt");
 const PREVIOUS_SYSTEM: &str = include_str!("prompts/system-previous.txt");
 const PROMPTS: [(&str, &str); 2] = [
@@ -55,35 +55,97 @@ fn field<'a>(value: &'a Value, key: &str) -> &'a str {
 	value.get(key).and_then(Value::as_str).unwrap_or_default()
 }
 
-fn index(articles: Option<&Value>, macros: Option<&Value>) -> String {
-	let rows = |value: Option<&Value>, name: &str| -> Vec<String> {
+fn list<'a>(value: Option<&'a Value>, key: &str) -> &'a [Value] {
+	value
+		.and_then(|value| value.get(key))
+		.and_then(Value::as_array)
+		.map_or(&[], Vec::as_slice)
+}
+
+fn catalog(projects: Option<&Value>) -> Vec<String> {
+	let mut sections = Vec::new();
+	let mut rows: Vec<String> = list(projects, "projects")
+		.iter()
+		.map(|project| {
+			let repo = field(project, "github_repo");
+			let bundles = if project.get("in_oneclient_bundles").and_then(Value::as_bool)
+				== Some(true)
+			{
+				" | OneClient bundles"
+			} else {
+				""
+			};
+			format!(
+				"- {} | {} | {} | {}{bundles}",
+				field(project, "id"),
+				field(project, "slug"),
+				field(project, "name"),
+				if repo.is_empty() { "none" } else { repo }
+			)
+		})
+		.collect();
+	rows.sort_by_key(|row| row.split(" | ").nth(2).map(str::to_lowercase));
+	if !rows.is_empty() {
+		sections.push(format!(
+			"# Projects\n\nid | slug | name | GitHub repo. Use the id in project_ids, \
+			 release_notes, add_release_watch and snooze_release.\n\n{}",
+			rows.join("\n")
+		));
+	}
+	let repos: Vec<String> = list(projects, "repos")
+		.iter()
+		.filter_map(Value::as_str)
+		.map(|repo| format!("- {repo}"))
+		.collect();
+	if !repos.is_empty() {
+		sections.push(format!(
+			"# Issue repos\n\nsearch_issues, file_issue and link_issue only work in \
+			 these repos:\n\n{}",
+			repos.join("\n")
+		));
+	}
+	sections
+}
+
+fn index(
+	articles: Option<&Value>,
+	macros: Option<&Value>,
+	projects: Option<&Value>
+) -> String {
+	let rows = |value: Option<&Value>, name: &str, keep_stale: bool| -> Vec<String> {
 		let mut rows: Vec<String> = value
 			.map(entries)
 			.unwrap_or_default()
 			.into_iter()
-			.filter(|entry| entry.get("stale").and_then(Value::as_bool) != Some(true))
-			.map(|entry| {
-				format!(
-					"- {} | {} | {}",
+			.filter_map(|entry| {
+				let stale = entry.get("stale").and_then(Value::as_bool) == Some(true);
+				if stale && !keep_stale {
+					return None;
+				}
+				Some(format!(
+					"- {} | {} | {}{}",
 					field(entry, "id"),
 					field(entry, "category"),
-					field(entry, name)
-				)
+					field(entry, name),
+					if stale { " | stale" } else { "" }
+				))
 			})
 			.collect();
 		rows.sort();
 		rows
 	};
-	let mut sections = Vec::new();
-	let articles = rows(articles, "title");
+	let mut sections = catalog(projects);
+	let articles = rows(articles, "title", true);
 	if !articles.is_empty() {
 		sections.push(format!(
-			"# Knowledgebase index\n\nid | category | title. Read the full text with \
-			 search_articles before you answer from an article.\n\n{}",
+			"# Knowledgebase index\n\nid | category | title, with stale on articles \
+			 that weren't checked recently. The best matches for the ticket come with \
+			 the turn in <kb_articles>; read any other article with read_article before \
+			 you answer from it.\n\n{}",
 			articles.join("\n")
 		));
 	}
-	let macros = rows(macros, "name");
+	let macros = rows(macros, "name", false);
 	if !macros.is_empty() {
 		sections.push(format!(
 			"# Macro index\n\nid | category | name. Read a macro filled in for the \
@@ -183,7 +245,12 @@ impl Agent {
 		}
 	}
 
-	pub fn tools(&self) -> &Value { &self.tools }
+	pub async fn tools(&self) -> Value {
+		match self.backend.offered().await {
+			Some(offered) => tools::offered(&self.tools, &offered),
+			None => self.tools.clone()
+		}
+	}
 
 	pub fn system_blocks(
 		&self,
@@ -274,16 +341,21 @@ impl Agent {
 			.call("support_agent_macros", json!({}))
 			.await
 			.ok();
-		if articles.is_none() && macros.is_none() {
+		let projects = self
+			.backend
+			.call("support_agent_projects", json!({}))
+			.await
+			.ok();
+		if articles.is_none() && macros.is_none() && projects.is_none() {
 			return;
 		}
-		let fresh = index(articles.as_ref(), macros.as_ref());
+		let fresh = index(articles.as_ref(), macros.as_ref(), projects.as_ref());
 		if let Ok(mut library) = self.library.write()
 			&& *library != fresh
 		{
 			tracing::info!(
 				bytes = fresh.len(),
-				"the Knowledgebase and macro index changed"
+				"the project, Knowledgebase and macro index changed"
 			);
 			*library = fresh;
 		}

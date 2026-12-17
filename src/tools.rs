@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
@@ -30,9 +32,11 @@ pub const BACKEND_TOOLS: &[&str] = &[
 	"support_agent_incidents",
 	"support_agent_attachment_text",
 	"support_agent_articles",
+	"get_support_agent_article",
 	"support_agent_macros",
 	"get_support_agent_macro",
 	"support_agent_release_notes",
+	"support_agent_projects",
 	"support_agent_search_issues",
 	"support_agent_issues",
 	"support_agent_findings",
@@ -51,6 +55,51 @@ pub const BACKEND_TOOLS: &[&str] = &[
 	"support_agent_incident_candidate",
 	"support_agent_kb_gap"
 ];
+
+const ROUTED: &[(&str, &str)] = &[
+	("read_log", "support_agent_attachment_text"),
+	("search_articles", "support_agent_articles"),
+	("read_article", "get_support_agent_article"),
+	("list_macros", "support_agent_macros"),
+	("read_macro", "get_support_agent_macro"),
+	("release_notes", "support_agent_release_notes"),
+	("search_issues", "support_agent_search_issues"),
+	("track_issues", "support_agent_issues"),
+	("search_findings", "support_agent_findings"),
+	("read_findings", "support_agent_findings"),
+	("write_findings", "support_agent_write_findings"),
+	("reply", "support_agent_reply"),
+	("add_note", "support_agent_note"),
+	("update_ticket", "update_support_agent_ticket"),
+	("request_files", "support_agent_requests"),
+	("add_release_watch", "support_agent_add_release_watch"),
+	("remove_release_watch", "support_agent_remove_release_watch"),
+	("join_incident", "support_agent_join_incident"),
+	("escalate", "support_agent_escalate"),
+	("file_issue", "support_agent_file_issue"),
+	("link_issue", "support_agent_link_issue"),
+	("hand_off", "support_agent_handoff"),
+	("report_incident_candidate", "support_agent_incident_candidate"),
+	("record_kb_gap", "support_agent_kb_gap")
+];
+
+pub fn offered(definitions: &Value, backend: &HashSet<String>) -> Value {
+	let Some(all) = definitions.as_array() else {
+		return definitions.clone();
+	};
+	Value::Array(
+		all.iter()
+			.filter(|tool| {
+				let name = tool.get("name").and_then(Value::as_str).unwrap_or_default();
+				ROUTED
+					.iter()
+					.find(|(model, _)| *model == name)
+					.is_none_or(|(_, route)| backend.contains(*route))
+			})
+			.cloned()
+			.collect()
+	)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
@@ -137,15 +186,26 @@ pub fn definitions() -> Value {
 		),
 		tool(
 			"search_articles",
-			"Search the Knowledgebase. Returns the full text of matching fresh \
-			 articles. Articles are the agreed answers and win over macros and older \
-			 replies.",
+			"Search the Knowledgebase by words from the problem. Returns the best \
+			 matches with the start of their text; read_article gives the whole \
+			 article. Articles are the agreed answers and win over macros and older \
+			 replies. stale=true means the article wasn't checked recently, so check \
+			 anything version-specific in it.",
 			object(
 				&json!({
 					"q": {"type": "string", "description": "What to look for."},
 					"category": {"type": "string", "description": "Optional ticket category to narrow the search."}
 				}),
 				&["q"]
+			)
+		),
+		tool(
+			"read_article",
+			"Read one Knowledgebase article's whole text by its id, from the \
+			 Knowledgebase index, <kb_articles> or search_articles.",
+			object(
+				&json!({"article_id": {"type": "string", "description": "The article's id."}}),
+				&["article_id"]
 			)
 		),
 		tool(
@@ -337,9 +397,10 @@ pub fn definitions() -> Value {
 		),
 		tool(
 			"reply",
-			"Send this turn's one public reply to the player. Set macro_id when the \
-			 reply uses a macro and article_id when it answers from an article. A reply \
-			 with a link off the allowlist waits for staff approval.",
+			"Send this turn's one public reply to the player. Call update_ticket with \
+			 your notes in the same response. Set macro_id when the reply uses a macro \
+			 and article_id when it answers from an article. A reply with a link off \
+			 the allowlist waits for staff approval.",
 			object(
 				&json!({
 					"content": {"type": "string", "description": "The reply, at most 4,000 characters."},
@@ -373,7 +434,14 @@ pub fn definitions() -> Value {
 					"resolution": {"type": "string", "enum": resolutions},
 					"resolution_detail": {"type": "string", "description": "Needed with third_party_mod: the mod's name."},
 					"snoozed_until": {"type": "string", "description": "RFC 3339 time for an on_hold snooze."},
-					"snooze_release": {"type": "object", "description": "Snooze until a release reaches the player."}
+					"snooze_release": object(
+						&json!({
+							"project_id": {"type": "string", "description": "The project's id."},
+							"mod_id": {"type": "string", "description": "For the OneClient bundles project: the bundled mod."},
+							"version": {"type": "string", "description": "The version with the fix."}
+						}),
+						&["project_id", "version"]
+					)
 				}),
 				&[]
 			)
@@ -406,7 +474,10 @@ pub fn definitions() -> Value {
 		tool(
 			"remove_release_watch",
 			"Remove a release watch from this ticket.",
-			object(&json!({"watch_id": {"type": "string"}}), &["watch_id"])
+			object(
+				&json!({"watch_id": {"type": "string", "description": "The watch's id from <release_watches>."}}),
+				&["watch_id"]
+			)
 		),
 		tool(
 			"join_incident",
@@ -455,8 +526,8 @@ pub fn definitions() -> Value {
 			"File a bug as a GitHub issue in a project's repo. Issues are public: no \
 			 names, IDs, server addresses or chat lines, and quote logs only from the \
 			 redacted text. Write in English and describe the problem without proposing \
-			 a fix. Once it's filed, mark the tracked issue done as bug_filed; a draft \
-			 isn't filed yet.",
+			 a fix. Once it's filed, that problem is done as bug_filed; a draft isn't \
+			 filed yet.",
 			object(
 				&json!({
 					"repo": {"type": "string", "description": "owner/name."},
@@ -474,7 +545,7 @@ pub fn definitions() -> Value {
 						}),
 						&["title", "summary", "steps", "expected", "actual", "versions"]
 					),
-					"key": {"type": "string", "description": "The tracked issue this bug belongs to."}
+					"key": {"type": "string", "description": "The tracked issue key this bug belongs to, if you track issues."}
 				}),
 				&["repo", "fields"]
 			)
@@ -488,7 +559,7 @@ pub fn definitions() -> Value {
 					"issue_id": {"type": "string"},
 					"repo": {"type": "string"},
 					"number": {"type": "integer"},
-					"key": {"type": "string", "description": "The tracked issue this bug belongs to."}
+					"key": {"type": "string", "description": "The tracked issue key this bug belongs to, if you track issues."}
 				}),
 				&[]
 			)
@@ -581,6 +652,11 @@ pub fn route(name: &str, input: &Value, ticket_id: Uuid, turn_id: Uuid) -> Optio
 		}
 		"search_articles" =>
 			read("support_agent_articles", pick(input, &["q", "category"])),
+		"read_article" => {
+			let mut arguments = Map::new();
+			arguments.insert("id".to_owned(), input.get("article_id")?.clone());
+			read("get_support_agent_article", arguments)
+		}
 		"list_macros" => read("support_agent_macros", pick(input, &["q", "category"])),
 		"read_macro" => {
 			let mut arguments = Map::new();

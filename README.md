@@ -17,7 +17,7 @@ Set these, then start `target/release/support-agent`.
 | Variable | Required | What it is |
 |---|---|---|
 | `SUPPORT_AGENT_BACKEND_URL` | yes | plus-backend's base URL, for example `https://api.polyfrost.org` |
-| `SUPPORT_AGENT_TOKEN` | yes | An API token with the `support_agent` scope |
+| `SUPPORT_AGENT_TOKEN` | yes | An API token with the `support_agent` scope and the `SUPPORT_AGENT` permission. The worker checks both at startup and exits with an error naming what's missing |
 | `SUPPORT_AGENT_KEYS` | yes | Claude API keys as `key_ref=key` pairs separated by commas. The backend picks the `key_ref` for each turn |
 | `SUPPORT_AGENT_ANTHROPIC_URL` | no | Defaults to `https://api.anthropic.com` |
 | `SUPPORT_AGENT_CONCURRENCY` | no | Turns running at once. Defaults to 4 |
@@ -25,7 +25,8 @@ Set these, then start `target/release/support-agent`.
 | `SUPPORT_AGENT_LINK_APPROVAL_TIMEOUT` | no | Link approval wait used in the prompt when the backend doesn't send one with the turn. Defaults to `10 minutes` |
 | `SUPPORT_AGENT_OPUS_EFFORT` | no | `low`, `medium`, `high`, `xhigh` or `max`. Defaults to `high` |
 | `SUPPORT_AGENT_KEEPALIVE` | no | `off` stops the prompt cache refreshes |
-| `SUPPORT_AGENT_WORK_POLL_SECS` | no | How often to check for missed work. Defaults to 300, minimum 30 |
+| `SUPPORT_AGENT_WORK_POLL_SECS` | no | How often to check for missed work while the event stream is up. Defaults to 300, minimum 30 |
+| `SUPPORT_AGENT_DOWN_POLL_SECS` | no | How often to check for work while the event stream is down. Defaults to 20, minimum 5 |
 | `SUPPORT_AGENT_SHUTDOWN_GRACE_SECS` | no | How long running turns get to finish on shutdown. Defaults to 60 |
 | `SUPPORT_AGENT_TICKETS` | no | Ticket ids separated by commas. When set, the agent works only on these tickets and ignores the rest. Meant for test servers |
 | `SUPPORT_AGENT_REPOS_DIR` | no | Where public GitHub repos are cloned for the code tools. Defaults to `repos`. Needs `git` on the path. The agent owns this folder, see below |

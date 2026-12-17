@@ -14,6 +14,14 @@ pub struct Digest {
 	pub raw: String
 }
 
+pub struct KbArticle {
+	pub id: String,
+	pub title: String,
+	pub category: String,
+	pub stale: bool,
+	pub body: String
+}
+
 #[derive(Clone)]
 pub struct RawSlice {
 	pub order: usize,
@@ -27,6 +35,7 @@ pub struct TurnView<'a> {
 	pub history: Option<&'a Value>,
 	pub incidents: Option<&'a Value>,
 	pub digests: &'a [Digest],
+	pub articles: &'a [KbArticle],
 	pub model: Model,
 	pub opus_on: bool
 }
@@ -258,6 +267,49 @@ fn tracked(ticket: &Value) -> String {
 		.join("\n")
 }
 
+fn projects(ticket: &Value) -> String {
+	let named = items(ticket, "projects");
+	items(ticket, "project_ids")
+		.iter()
+		.filter_map(Value::as_str)
+		.map(|id| {
+			match named
+				.iter()
+				.find(|project| project.get("id").and_then(Value::as_str) == Some(id))
+			{
+				Some(project) => format!(
+					"<project id=\"{id}\" slug=\"{}\">{}</project>",
+					attr(&text(project, "slug")),
+					attr(&text(project, "name"))
+				),
+				None => format!("<project id=\"{id}\"/>")
+			}
+		})
+		.collect::<Vec<_>>()
+		.join("\n")
+}
+
+fn release_watches(ticket: &Value) -> String {
+	items(ticket, "release_watches")
+		.iter()
+		.map(|watch| {
+			let mod_id = text(watch, "mod_id");
+			let mod_id = if mod_id.is_empty() {
+				String::new()
+			} else {
+				format!(" mod=\"{}\"", attr(&mod_id))
+			};
+			format!(
+				"<watch id=\"{}\" project=\"{}\"{mod_id} version=\"{}\"/>",
+				text(watch, "id"),
+				text(watch, "project_id"),
+				attr(&text(watch, "version"))
+			)
+		})
+		.collect::<Vec<_>>()
+		.join("\n")
+}
+
 fn messages(ticket: &Value, out: &mut String) {
 	for message in items(ticket, "messages") {
 		let files = items(message, "attachment_ids")
@@ -400,22 +452,31 @@ pub fn turn_message(view: &TurnView<'_>) -> String {
 	} else {
 		"no"
 	};
-	let projects = items(ticket, "project_ids")
+	let linked = match ticket.get("linked").and_then(Value::as_bool) {
+		Some(true) => "yes",
+		Some(false) => "no",
+		None => "unknown"
+	};
+	let tags = items(ticket, "tags")
 		.iter()
 		.filter_map(Value::as_str)
+		.map(attr)
 		.collect::<Vec<_>>()
 		.join(",");
 	let mut out = String::new();
 	let _ = writeln!(
 		out,
-		"<ticket number=\"{}\" source=\"{}\" language=\"{}\" category=\"{}\" \
-		 projects=\"{projects}\" status=\"{}\" owner=\"{}\" \
-		 solve_check=\"{solve_check}\" info_gathering=\"{gathering}\" incident=\"{}\" \
-		 escalated=\"{escalated}\" issues=\"{}\" model=\"{}\" opus=\"{}\">",
+		"<ticket number=\"{}\" source=\"{}\" mode=\"{}\" linked=\"{linked}\" \
+		 language=\"{}\" category=\"{}\" priority=\"{}\" tags=\"{tags}\" status=\"{}\" \
+		 owner=\"{}\" solve_check=\"{solve_check}\" info_gathering=\"{gathering}\" \
+		 incident=\"{}\" escalated=\"{escalated}\" issues=\"{}\" model=\"{}\" \
+		 opus=\"{}\">",
 		text(ticket, "number"),
 		text(ticket, "source"),
+		or_none(attr(&text(ticket, "mode"))),
 		or_none(attr(&text(ticket, "language"))),
 		or_none(attr(&text(ticket, "category"))),
+		text(ticket, "priority"),
 		text(ticket, "status"),
 		text(ticket, "owner"),
 		incident_label(ticket),
@@ -423,6 +484,7 @@ pub fn turn_message(view: &TurnView<'_>) -> String {
 		view.model.tier(),
 		if view.opus_on { "on" } else { "off" }
 	);
+	let _ = writeln!(out, "<projects>\n{}\n</projects>", projects(ticket));
 	let _ = writeln!(
 		out,
 		"<player>{}</player>",
@@ -506,12 +568,32 @@ pub fn turn_message(view: &TurnView<'_>) -> String {
 		out.push_str("</log_digests>\n");
 	}
 	let _ = writeln!(out, "<open_requests>{}</open_requests>", requests(ticket));
+	let _ = writeln!(
+		out,
+		"<release_watches>\n{}\n</release_watches>",
+		release_watches(ticket)
+	);
 	let _ = writeln!(out, "<history>{}</history>", history(view.history));
 	out.push_str("<messages>\n");
 	messages(ticket, &mut out);
 	out.push_str("</messages>\n<whispers>\n");
 	whispers(ticket, &mut out);
 	out.push_str("</whispers>\n</ticket>\n");
+	if !view.articles.is_empty() {
+		out.push_str("<kb_articles>\n");
+		for article in view.articles {
+			let stale = if article.stale { " stale=\"yes\"" } else { "" };
+			let _ = writeln!(
+				out,
+				"<article id=\"{}\" title=\"{}\" category=\"{}\"{stale}>\n{}\n</article>",
+				attr(&article.id),
+				attr(&article.title),
+				attr(&article.category),
+				article.body.trim()
+			);
+		}
+		out.push_str("</kb_articles>\n");
+	}
 	let incidents = view.incidents.map(plain).unwrap_or_default();
 	let _ = write!(out, "<active_incidents>{incidents}</active_incidents>");
 	out
