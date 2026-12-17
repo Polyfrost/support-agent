@@ -233,18 +233,21 @@ async fn main() -> ExitCode {
 	}
 
 	let (stop, stopped) = watch::channel(false);
+	let (stream_up, stream_state) = watch::channel(false);
 	let scheduler = Arc::new(Scheduler::new(agent.config.tickets.clone()));
 	let events = tokio::spawn(events::run(
 		agent.clone(),
 		scheduler.clone(),
 		http,
 		run_id,
-		stopped.clone()
+		stopped.clone(),
+		stream_up
 	));
 	let poll = tokio::spawn(events::poll(
 		agent.clone(),
 		scheduler.clone(),
-		stopped.clone()
+		stopped.clone(),
+		stream_state
 	));
 	let keepalive = tokio::spawn(keepalive::run(agent.clone(), stopped.clone()));
 	let library = tokio::spawn(agent::library(agent.clone(), stopped.clone()));

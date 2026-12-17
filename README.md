@@ -25,7 +25,8 @@ Set these, then start `target/release/support-agent`.
 | `SUPPORT_AGENT_LINK_APPROVAL_TIMEOUT` | no | Link approval wait used in the prompt when the backend doesn't send one with the turn. Defaults to `10 minutes` |
 | `SUPPORT_AGENT_OPUS_EFFORT` | no | `low`, `medium`, `high`, `xhigh` or `max`. Defaults to `high` |
 | `SUPPORT_AGENT_KEEPALIVE` | no | `off` stops the prompt cache refreshes |
-| `SUPPORT_AGENT_WORK_POLL_SECS` | no | How often to check for missed work. Defaults to 300, minimum 30 |
+| `SUPPORT_AGENT_WORK_POLL_SECS` | no | How often to check for missed work while the event stream is up. Defaults to 300, minimum 30 |
+| `SUPPORT_AGENT_DOWN_POLL_SECS` | no | How often to check for work while the event stream is down. Defaults to 20, minimum 5 |
 | `SUPPORT_AGENT_SHUTDOWN_GRACE_SECS` | no | How long running turns get to finish on shutdown. Defaults to 60 |
 | `SUPPORT_AGENT_TICKETS` | no | Ticket ids separated by commas. When set, the agent works only on these tickets and ignores the rest. Meant for test servers |
 | `SUPPORT_AGENT_REPOS_DIR` | no | Where public GitHub repos are cloned for the code tools. Defaults to `repos`. Needs `git` on the path. The agent owns this folder, see below |

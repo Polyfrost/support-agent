@@ -50,6 +50,7 @@ pub struct Config {
 	pub opus_effort: String,
 	pub keepalive: bool,
 	pub work_poll: Duration,
+	pub down_poll: Duration,
 	pub shutdown_grace: Duration,
 	pub tickets: Option<HashSet<Uuid>>,
 	pub repos_dir: PathBuf,
@@ -229,6 +230,9 @@ impl Config {
 			keepalive,
 			work_poll: Duration::from_secs(
 				number("SUPPORT_AGENT_WORK_POLL_SECS", 300)?.max(30)
+			),
+			down_poll: Duration::from_secs(
+				number("SUPPORT_AGENT_DOWN_POLL_SECS", 20)?.max(5)
 			),
 			shutdown_grace: Duration::from_secs(number(
 				"SUPPORT_AGENT_SHUTDOWN_GRACE_SECS",

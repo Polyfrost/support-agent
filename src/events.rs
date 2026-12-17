@@ -167,7 +167,8 @@ async fn listen(
 	scheduler: &Arc<Scheduler>,
 	http: &Client,
 	run_id: Uuid,
-	shutdown: &mut watch::Receiver<bool>
+	shutdown: &mut watch::Receiver<bool>,
+	stream: &watch::Sender<bool>
 ) -> Result<(), String> {
 	let url = format!("{}/v1/agent/support/events", agent.config.backend_url);
 	let response = http
@@ -197,6 +198,7 @@ async fn listen(
 		return Err(format!("the event stream answered {status}"));
 	}
 	tracing::info!("listening for agent events");
+	stream.send_replace(true);
 	{
 		let agent = agent.clone();
 		let scheduler = scheduler.clone();
@@ -233,7 +235,8 @@ pub async fn run(
 	scheduler: Arc<Scheduler>,
 	http: Client,
 	run_id: Uuid,
-	mut shutdown: watch::Receiver<bool>
+	mut shutdown: watch::Receiver<bool>,
+	stream: watch::Sender<bool>
 ) {
 	let mut backoff = Duration::from_secs(1);
 	loop {
@@ -241,7 +244,10 @@ pub async fn run(
 			return;
 		}
 		let connected_at = Instant::now();
-		match listen(&agent, &scheduler, &http, run_id, &mut shutdown).await {
+		let listened =
+			listen(&agent, &scheduler, &http, run_id, &mut shutdown, &stream).await;
+		stream.send_replace(false);
+		match listened {
 			Ok(()) => return,
 			Err(error) => tracing::warn!(%error, "lost the event stream")
 		}
@@ -259,11 +265,23 @@ pub async fn run(
 pub async fn poll(
 	agent: Arc<Agent>,
 	scheduler: Arc<Scheduler>,
-	mut shutdown: watch::Receiver<bool>
+	mut shutdown: watch::Receiver<bool>,
+	mut stream: watch::Receiver<bool>
 ) {
 	loop {
+		let wait = if *stream.borrow_and_update() {
+			agent.config.work_poll
+		} else {
+			agent.config.down_poll
+		};
 		tokio::select! {
-			() = sleep(agent.config.work_poll) => {}
+			() = sleep(wait) => {}
+			changed = stream.changed() => {
+				if changed.is_err() {
+					return;
+				}
+				continue;
+			}
 			_ = shutdown.changed() => return
 		}
 		if *shutdown.borrow() {
