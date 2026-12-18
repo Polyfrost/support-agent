@@ -540,7 +540,8 @@ impl Lookup<'_> {
 			));
 		}
 		let tail_label = ranges.first().map(|(label, _)| label.clone());
-		ranges.extend(GREPS.iter().map(|needle| {
+		let middle = tail_from.is_none_or(|tail_from| tail_from > HEAD_LINES + 1);
+		ranges.extend(GREPS.iter().filter(|_| middle).map(|needle| {
 			let mut range = json!({ "from": HEAD_LINES + 1, "grep": needle });
 			if let Some(tail_from) = tail_from {
 				range["to"] = json!(tail_from - 1);
@@ -1330,7 +1331,7 @@ impl Turn<'_> {
 				self.ran_model = model;
 			}
 			let uses_tools = message.stop_reason.as_deref() == Some("tool_use");
-			let calls: Vec<Value> = message
+			let mut calls: Vec<Value> = message
 				.content
 				.iter()
 				.filter(|block| {
@@ -1341,6 +1342,11 @@ impl Turn<'_> {
 			messages.push(json!({ "role": "assistant", "content": message.content }));
 			if !uses_tools || calls.is_empty() {
 				break;
+			}
+			// A sent reply carries the turn's file requests on Discord, so they go
+			// first. Drafts need the reply to exist before anything else.
+			if render::text(ticket, "mode") == "send" {
+				calls.sort_by_key(|call| render::text(call, "name") != "request_files");
 			}
 			let mut results = Vec::with_capacity(calls.len() + 1);
 			for call in &calls {

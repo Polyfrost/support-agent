@@ -449,7 +449,8 @@ pub fn definitions() -> Value {
 		tool(
 			"request_files",
 			"Ask the player for files. The player gets a one-click Send in game and in \
-			 the launcher, and the file's location on Discord.",
+			 the launcher. On Discord the file's location goes under this turn's reply \
+			 in the same message, so don't repeat it there.",
 			object(
 				&json!({
 					"kinds": {"type": "array", "items": {"type": "string", "enum": request_kinds}, "minItems": 1},
