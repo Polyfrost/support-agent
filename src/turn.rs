@@ -191,6 +191,7 @@ fn ends_turn(error: &ToolError) -> bool {
 		|| error.is(409, "not_agent_owned")
 		|| error.is(409, "closed")
 		|| error.is(409, "paused")
+		|| error.is(409, "agent_off")
 }
 
 /// The backend refuses to talk to the player before the ticket has a category,
@@ -1355,9 +1356,11 @@ impl Turn<'_> {
 			if !uses_tools || calls.is_empty() {
 				break;
 			}
-			// Drafts need the reply to exist before anything else.
 			if render::text(ticket, "mode") == "send" {
 				calls.sort_by_key(send_order);
+			} else {
+				// A draft's other actions wait with it, so it has to exist first.
+				calls.sort_by_key(|call| render::text(call, "name") != "reply");
 			}
 			let mut results = Vec::with_capacity(calls.len() + 1);
 			for call in &calls {

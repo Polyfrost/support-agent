@@ -425,7 +425,7 @@ pub fn definitions() -> Value {
 			object(
 				&json!({
 					"agent_notes": {"type": "string", "description": "Your notes, at most 40 lines, in English. Replaces the old notes."},
-					"category": {"type": "string"},
+					"category": {"type": "string", "description": "crash, bug, performance, how_to, cosmetics_store, account, feature_request, partnership, appeal or other."},
 					"project_ids": {"type": "array", "items": {"type": "string"}},
 					"tags": {"type": "array", "items": {"type": "string"}},
 					"language": {"type": "string", "description": "en, de, es, fr, pl, pt, tr or ru."},
