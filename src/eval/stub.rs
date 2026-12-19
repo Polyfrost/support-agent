@@ -626,7 +626,7 @@ impl ReplayStub {
 				.or_default()
 				.linked_issues
 				.push(body.clone());
-			return Ok(json!({ "ok": true, "workaround": workaround }));
+			return Ok(json!({ "state": "open", "workaround": workaround }));
 		}
 		let record = live.records.entry(ticket).or_default();
 		match name {

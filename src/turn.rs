@@ -30,6 +30,7 @@ const AUDIT_HOLD: &str = "This is the daily check, so nothing goes to the player
 const SLOW_TOOL_NOTE: &str =
 	"That took too long and was stopped. Try something else, or reply with what you have.";
 const MAX_STEPS: usize = 40;
+const REPLY_WAITS: &str = "Not done: read the issue result first, then call this again.";
 const SCREENING_WAIT: Duration = Duration::from_secs(15);
 const OVER_BUDGET_CALLS: u32 = 2;
 const MAIN_MAX_TOKENS: u32 = 16_000;
@@ -227,6 +228,27 @@ fn send_order(call: &Value) -> u8 {
 		Some("request_files") => 1,
 		_ => 2
 	}
+}
+
+fn files_bug(call: &Value) -> bool {
+	matches!(render::text(call, "name").as_str(), "file_issue" | "link_issue")
+}
+
+/// A reply written next to the filing call assumes it worked, so the call goes first.
+/// Calls before the reply stay put: a new category can change how the issue is filed.
+fn file_before_reply(calls: &mut [Value]) {
+	if let Some(reply) = calls
+		.iter()
+		.position(|call| render::text(call, "name") == "reply")
+	{
+		calls[reply..].sort_by_key(|call| !files_bug(call));
+	}
+}
+
+fn not_filed(result: &Value) -> bool {
+	is_set(result, "is_error")
+		|| serde_json::from_str::<Value>(&render::text(result, "content"))
+			.is_ok_and(|issue| issue["state"] != "open")
 }
 
 fn hands_off(error: &ToolError) -> bool { error.is(409, "guardrail") }
@@ -1379,15 +1401,24 @@ impl Turn<'_> {
 			if !uses_tools || calls.is_empty() {
 				break;
 			}
-			if render::text(ticket, "mode") == "send" {
+			let sends = render::text(ticket, "mode") == "send";
+			if sends {
 				calls.sort_by_key(send_order);
+				file_before_reply(&mut calls);
 			} else {
 				let uncategorised = !is_set(ticket, "category");
 				calls.sort_by_key(|call| draft_order(call, uncategorised));
 			}
+			let mut reply_waits = false;
 			let mut results = Vec::with_capacity(calls.len() + 1);
 			for call in &calls {
-				results.push(self.run_tool(call, &mut model).await?);
+				if reply_waits && render::text(call, "name") == "reply" {
+					results.push(tool_result(&render::text(call, "id"), REPLY_WAITS, true));
+					continue;
+				}
+				let result = self.run_tool(call, &mut model).await?;
+				reply_waits |= sends && files_bug(call) && not_filed(&result);
+				results.push(result);
 			}
 			if self.used_tokens >= self.budget_tokens && !budget_noted {
 				results.push(json!({ "type": "text", "text": BUDGET_NOTE }));
@@ -1805,7 +1836,7 @@ fn trim_middle(text: &str, limit: usize) -> String {
 mod tests {
 	use serde_json::json;
 
-	use super::{draft_order, send_order};
+	use super::{draft_order, file_before_reply, not_filed, send_order, tool_result};
 
 	#[test]
 	fn category_and_files_go_before_the_reply() {
@@ -1837,5 +1868,25 @@ mod tests {
 		let sorts = json!({ "name": "update_ticket", "input": { "category": "crash" } });
 		assert!(draft_order(&sorts, true) < draft_order(&reply, true));
 		assert!(draft_order(&sorts, false) > draft_order(&reply, false));
+	}
+
+	#[test]
+	fn filing_goes_right_before_the_reply() {
+		let mut calls = ["update_ticket", "reply", "hand_off", "file_issue"]
+			.map(|name| json!({ "name": name }));
+		file_before_reply(&mut calls);
+		let names = calls.map(|call| call["name"].clone());
+		assert_eq!(names, ["update_ticket", "file_issue", "reply", "hand_off"]);
+	}
+
+	#[test]
+	fn a_reply_waits_when_the_issue_was_not_filed() {
+		let filed = json!({ "state": "open", "number": 1 }).to_string();
+		let draft = json!({ "state": "draft", "number": null }).to_string();
+		assert!(!not_filed(&tool_result("a", &filed, false)));
+		assert!(not_filed(&tool_result("a", &draft, false)));
+		let closed = json!({ "state": "closed_not_planned", "number": 1 }).to_string();
+		assert!(not_filed(&tool_result("a", &closed, false)));
+		assert!(not_filed(&tool_result("a", "GitHub is down", true)));
 	}
 }

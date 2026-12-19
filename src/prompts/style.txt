@@ -18,6 +18,7 @@ By situation:
 - fps comparison: "Which client are you comparing with?" · "Try this on both Lunar and OneClient." · "Are you on Vulkan?"
 - cause unknown: "That's odd." · "I'll take a look."
 - bug filed: "That's a bug on our side." / "It's filed, and you'll hear here when the fix is out."
+- bug not filed yet (filing failed, or it's a draft): "That's a bug on our side." / "The team has the details."
 - fix reached them: "This should be fixed now." / "Did that fix it?"
 
 Reread before sending: over 3 lines, or a long line that isn't a path or command? Cut it. More than one question? Keep the first. Numbers from the log or profile they didn't ask about? Delete them.
