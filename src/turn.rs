@@ -195,10 +195,13 @@ fn ends_turn(error: &ToolError) -> bool {
 }
 
 /// The category and the projects decide whether the agent is on for a ticket.
+/// A snooze puts it on hold, so it waits for the reply like a status does.
 fn moves_ticket(call: &Value) -> bool {
 	let input = &call["input"];
 	(is_set(input, "category") || is_set(input, "project_ids"))
-		&& !is_set(input, "status")
+		&& !["status", "snoozed_until", "snooze_release"]
+			.iter()
+			.any(|key| is_set(input, key))
 }
 
 /// A draft's other actions wait with it, so it has to exist first. A ticket's
@@ -1824,6 +1827,8 @@ mod tests {
 		assert_eq!(send_order(&resolves), 2);
 		let moves = json!({ "name": "update_ticket", "input": { "project_ids": ["x"] } });
 		assert_eq!(send_order(&moves), 0);
+		let snoozes = json!({ "name": "update_ticket", "input": { "category": "bug", "snoozed_until": "x" } });
+		assert_eq!(send_order(&snoozes), 2);
 	}
 
 	#[test]
