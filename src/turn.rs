@@ -193,6 +193,18 @@ fn ends_turn(error: &ToolError) -> bool {
 		|| error.is(409, "paused")
 }
 
+/// The backend refuses to talk to the player before the ticket has a category,
+/// and a sent reply carries the turn's file requests on Discord. A reply sets
+/// the status, so an update that changes it stays where the model put it.
+fn send_order(call: &Value) -> u8 {
+	let sets = |key: &str| call["input"].get(key).is_some_and(|value| !value.is_null());
+	match call["name"].as_str() {
+		Some("update_ticket") if sets("category") && !sets("status") => 0,
+		Some("request_files") => 1,
+		_ => 2
+	}
+}
+
 fn hands_off(error: &ToolError) -> bool { error.is(409, "guardrail") }
 
 fn read_failure(failure: CallFailure) -> TurnError {
@@ -844,11 +856,11 @@ impl Turn<'_> {
 			return Ok(None);
 		}
 		let category = render::text(ticket, "category");
-		let query = if category.is_empty() {
-			json!({})
-		} else {
-			json!({ "category": category })
-		};
+		// A macro reply ends the turn before anything could set the category.
+		if category.is_empty() {
+			return Ok(None);
+		}
+		let query = json!({ "category": category });
 		let Some(macros) = self.optional(MACROS, query).await? else {
 			return Ok(None);
 		};
@@ -1343,10 +1355,9 @@ impl Turn<'_> {
 			if !uses_tools || calls.is_empty() {
 				break;
 			}
-			// A sent reply carries the turn's file requests on Discord, so they go
-			// first. Drafts need the reply to exist before anything else.
+			// Drafts need the reply to exist before anything else.
 			if render::text(ticket, "mode") == "send" {
-				calls.sort_by_key(|call| render::text(call, "name") != "request_files");
+				calls.sort_by_key(send_order);
 			}
 			let mut results = Vec::with_capacity(calls.len() + 1);
 			for call in &calls {
@@ -1762,4 +1773,31 @@ fn trim_middle(text: &str, limit: usize) -> String {
 		"{head}\n=== {} characters left out, use read_log ===\n{tail}",
 		count - limit
 	)
+}
+
+#[cfg(test)]
+mod tests {
+	use serde_json::json;
+
+	use super::send_order;
+
+	#[test]
+	fn category_and_files_go_before_the_reply() {
+		let mut calls = [
+			json!({ "name": "reply", "input": {} }),
+			json!({ "name": "update_ticket", "input": { "agent_notes": "x" } }),
+			json!({ "name": "request_files", "input": {} }),
+			json!({ "name": "update_ticket", "input": { "category": "crash" } })
+		];
+		calls.sort_by_key(send_order);
+		let names: Vec<_> = calls.iter().map(|call| &call["name"]).collect();
+		assert_eq!(names, [
+			"update_ticket",
+			"request_files",
+			"reply",
+			"update_ticket"
+		]);
+		let resolves = json!({ "name": "update_ticket", "input": { "category": "bug", "status": "resolved" } });
+		assert_eq!(send_order(&resolves), 2);
+	}
 }
