@@ -241,8 +241,8 @@ pub fn definitions() -> Value {
 		tool(
 			"search_issues",
 			"Search open GitHub issues in an allowlisted repo. Returns number, title, \
-			 labels and any workaround the team approved for players. Search before \
-			 filing a bug.",
+			 labels and any workaround the team approved for players, plus the open \
+			 pull requests that match. Search before filing a bug.",
 			object(
 				&json!({
 					"repo": {"type": "string", "description": "owner/name, such as Polyfrost/OneConfig."},
