@@ -1354,6 +1354,8 @@ impl Turn<'_> {
 			for call in &calls {
 				if reply_waits && render::text(call, "name") == "reply" {
 					results.push(tool_result(&render::text(call, "id"), REPLY_WAITS, true));
+					// The reply needs one more model call, even past the budget.
+					self.over_budget_calls = self.over_budget_calls.saturating_sub(1);
 					continue;
 				}
 				results.push(self.run_tool(call, &mut model).await?);
