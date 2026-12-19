@@ -198,10 +198,21 @@ fn files_bug(call: &Value) -> bool {
 	matches!(render::text(call, "name").as_str(), "file_issue" | "link_issue")
 }
 
+/// A reply written next to the filing call assumes it worked, so the call goes first.
+/// Calls before the reply stay put: a new category can change how the issue is filed.
+fn file_before_reply(calls: &mut [Value]) {
+	if let Some(reply) = calls
+		.iter()
+		.position(|call| render::text(call, "name") == "reply")
+	{
+		calls[reply..].sort_by_key(|call| !files_bug(call));
+	}
+}
+
 fn not_filed(result: &Value) -> bool {
 	is_set(result, "is_error")
 		|| serde_json::from_str::<Value>(&render::text(result, "content"))
-			.is_ok_and(|issue| issue["state"] == "draft")
+			.is_ok_and(|issue| issue["state"] != "open")
 }
 
 fn hands_off(error: &ToolError) -> bool { error.is(409, "guardrail") }
@@ -1353,10 +1364,9 @@ impl Turn<'_> {
 			if !uses_tools || calls.is_empty() {
 				break;
 			}
-			// A reply written next to the filing call assumes it worked.
 			let sends = render::text(ticket, "mode") == "send";
 			if sends {
-				calls.sort_by_key(|call| !files_bug(call));
+				file_before_reply(&mut calls);
 			}
 			let mut reply_waits = false;
 			let mut results = Vec::with_capacity(calls.len() + 1);
@@ -1785,7 +1795,16 @@ fn trim_middle(text: &str, limit: usize) -> String {
 mod tests {
 	use serde_json::json;
 
-	use super::{not_filed, tool_result};
+	use super::{file_before_reply, not_filed, tool_result};
+
+	#[test]
+	fn filing_goes_right_before_the_reply() {
+		let mut calls = ["update_ticket", "reply", "hand_off", "file_issue"]
+			.map(|name| json!({ "name": name }));
+		file_before_reply(&mut calls);
+		let names = calls.map(|call| call["name"].clone());
+		assert_eq!(names, ["update_ticket", "file_issue", "reply", "hand_off"]);
+	}
 
 	#[test]
 	fn a_reply_waits_when_the_issue_was_not_filed() {
@@ -1793,6 +1812,8 @@ mod tests {
 		let draft = json!({ "state": "draft", "number": null }).to_string();
 		assert!(!not_filed(&tool_result("a", &filed, false)));
 		assert!(not_filed(&tool_result("a", &draft, false)));
+		let closed = json!({ "state": "closed_not_planned", "number": 1 }).to_string();
+		assert!(not_filed(&tool_result("a", &closed, false)));
 		assert!(not_filed(&tool_result("a", "GitHub is down", true)));
 	}
 }
