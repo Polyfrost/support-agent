@@ -30,6 +30,7 @@ const AUDIT_HOLD: &str = "This is the daily check, so nothing goes to the player
 const SLOW_TOOL_NOTE: &str =
 	"That took too long and was stopped. Try something else, or reply with what you have.";
 const MAX_STEPS: usize = 40;
+const REPLY_WAITS: &str = "Not sent: read the issue result above first, then reply.";
 const SCREENING_WAIT: Duration = Duration::from_secs(15);
 const OVER_BUDGET_CALLS: u32 = 2;
 const MAIN_MAX_TOKENS: u32 = 16_000;
@@ -191,6 +192,12 @@ fn ends_turn(error: &ToolError) -> bool {
 		|| error.is(409, "not_agent_owned")
 		|| error.is(409, "closed")
 		|| error.is(409, "paused")
+}
+
+fn files_bug(calls: &[Value]) -> bool {
+	calls.iter().any(|call| {
+		matches!(render::text(call, "name").as_str(), "file_issue" | "link_issue")
+	})
 }
 
 fn hands_off(error: &ToolError) -> bool { error.is(409, "guardrail") }
@@ -1342,8 +1349,13 @@ impl Turn<'_> {
 			if !uses_tools || calls.is_empty() {
 				break;
 			}
+			let reply_waits = render::text(ticket, "mode") == "send" && files_bug(&calls);
 			let mut results = Vec::with_capacity(calls.len() + 1);
 			for call in &calls {
+				if reply_waits && render::text(call, "name") == "reply" {
+					results.push(tool_result(&render::text(call, "id"), REPLY_WAITS, true));
+					continue;
+				}
 				results.push(self.run_tool(call, &mut model).await?);
 			}
 			if self.used_tokens >= self.budget_tokens && !budget_noted {
@@ -1756,4 +1768,19 @@ fn trim_middle(text: &str, limit: usize) -> String {
 		"{head}\n=== {} characters left out, use read_log ===\n{tail}",
 		count - limit
 	)
+}
+
+#[cfg(test)]
+mod tests {
+	use serde_json::json;
+
+	use super::files_bug;
+
+	#[test]
+	fn a_reply_waits_for_the_issue_result() {
+		let reply = json!({ "name": "reply", "input": {} });
+		assert!(files_bug(&[reply.clone(), json!({ "name": "file_issue" })]));
+		assert!(files_bug(&[json!({ "name": "link_issue" }), reply.clone()]));
+		assert!(!files_bug(&[reply, json!({ "name": "update_ticket" })]));
+	}
 }
