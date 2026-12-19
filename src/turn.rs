@@ -194,10 +194,14 @@ fn ends_turn(error: &ToolError) -> bool {
 		|| error.is(409, "paused")
 }
 
-fn files_bug(calls: &[Value]) -> bool {
-	calls.iter().any(|call| {
-		matches!(render::text(call, "name").as_str(), "file_issue" | "link_issue")
-	})
+fn files_bug(call: &Value) -> bool {
+	matches!(render::text(call, "name").as_str(), "file_issue" | "link_issue")
+}
+
+fn not_filed(result: &Value) -> bool {
+	is_set(result, "is_error")
+		|| serde_json::from_str::<Value>(&render::text(result, "content"))
+			.is_ok_and(|issue| issue["state"] == "draft")
 }
 
 fn hands_off(error: &ToolError) -> bool { error.is(409, "guardrail") }
@@ -1320,11 +1324,9 @@ impl Turn<'_> {
 		let mut messages =
 			vec![json!({ "role": "user", "content": render::turn_message(&view) })];
 		let mut budget_noted = false;
-		let mut filed = false;
 		for _ in 0..MAX_STEPS {
 			if self.used_tokens >= self.budget_tokens {
-				// Filing can use the last call, and the player still needs the reply.
-				if self.over_budget_calls >= OVER_BUDGET_CALLS + u32::from(filed) {
+				if self.over_budget_calls >= OVER_BUDGET_CALLS {
 					tracing::info!(ticket = %self.ticket_id, "the turn's token budget is used up");
 					break;
 				}
@@ -1339,7 +1341,7 @@ impl Turn<'_> {
 				self.ran_model = model;
 			}
 			let uses_tools = message.stop_reason.as_deref() == Some("tool_use");
-			let calls: Vec<Value> = message
+			let mut calls: Vec<Value> = message
 				.content
 				.iter()
 				.filter(|block| {
@@ -1351,18 +1353,21 @@ impl Turn<'_> {
 			if !uses_tools || calls.is_empty() {
 				break;
 			}
-			let files = files_bug(&calls);
-			filed |= files;
-			let reply_waits = files && render::text(ticket, "mode") == "send";
+			// A reply written next to the filing call assumes it worked.
+			let sends = render::text(ticket, "mode") == "send";
+			if sends {
+				calls.sort_by_key(|call| !files_bug(call));
+			}
+			let mut reply_waits = false;
 			let mut results = Vec::with_capacity(calls.len() + 1);
 			for call in &calls {
-				if reply_waits
-					&& matches!(render::text(call, "name").as_str(), "reply" | "hand_off")
-				{
+				if reply_waits && render::text(call, "name") == "reply" {
 					results.push(tool_result(&render::text(call, "id"), REPLY_WAITS, true));
 					continue;
 				}
-				results.push(self.run_tool(call, &mut model).await?);
+				let result = self.run_tool(call, &mut model).await?;
+				reply_waits |= sends && files_bug(call) && not_filed(&result);
+				results.push(result);
 			}
 			if self.used_tokens >= self.budget_tokens && !budget_noted {
 				results.push(json!({ "type": "text", "text": BUDGET_NOTE }));
@@ -1780,13 +1785,14 @@ fn trim_middle(text: &str, limit: usize) -> String {
 mod tests {
 	use serde_json::json;
 
-	use super::files_bug;
+	use super::{not_filed, tool_result};
 
 	#[test]
-	fn a_reply_waits_for_the_issue_result() {
-		let reply = json!({ "name": "reply", "input": {} });
-		assert!(files_bug(&[reply.clone(), json!({ "name": "file_issue" })]));
-		assert!(files_bug(&[json!({ "name": "link_issue" }), reply.clone()]));
-		assert!(!files_bug(&[reply, json!({ "name": "update_ticket" })]));
+	fn a_reply_waits_when_the_issue_was_not_filed() {
+		let filed = json!({ "state": "open", "number": 1 }).to_string();
+		let draft = json!({ "state": "draft", "number": null }).to_string();
+		assert!(!not_filed(&tool_result("a", &filed, false)));
+		assert!(not_filed(&tool_result("a", &draft, false)));
+		assert!(not_filed(&tool_result("a", "GitHub is down", true)));
 	}
 }
