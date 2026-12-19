@@ -30,7 +30,7 @@ const AUDIT_HOLD: &str = "This is the daily check, so nothing goes to the player
 const SLOW_TOOL_NOTE: &str =
 	"That took too long and was stopped. Try something else, or reply with what you have.";
 const MAX_STEPS: usize = 40;
-const REPLY_WAITS: &str = "Not sent: read the issue result above first, then reply.";
+const REPLY_WAITS: &str = "Not done: read the issue result first, then call this again.";
 const SCREENING_WAIT: Duration = Duration::from_secs(15);
 const OVER_BUDGET_CALLS: u32 = 2;
 const MAIN_MAX_TOKENS: u32 = 16_000;
@@ -1320,9 +1320,11 @@ impl Turn<'_> {
 		let mut messages =
 			vec![json!({ "role": "user", "content": render::turn_message(&view) })];
 		let mut budget_noted = false;
+		let mut filed = false;
 		for _ in 0..MAX_STEPS {
 			if self.used_tokens >= self.budget_tokens {
-				if self.over_budget_calls >= OVER_BUDGET_CALLS {
+				// Filing can use the last call, and the player still needs the reply.
+				if self.over_budget_calls >= OVER_BUDGET_CALLS + u32::from(filed) {
 					tracing::info!(ticket = %self.ticket_id, "the turn's token budget is used up");
 					break;
 				}
@@ -1349,13 +1351,15 @@ impl Turn<'_> {
 			if !uses_tools || calls.is_empty() {
 				break;
 			}
-			let reply_waits = render::text(ticket, "mode") == "send" && files_bug(&calls);
+			let files = files_bug(&calls);
+			filed |= files;
+			let reply_waits = files && render::text(ticket, "mode") == "send";
 			let mut results = Vec::with_capacity(calls.len() + 1);
 			for call in &calls {
-				if reply_waits && render::text(call, "name") == "reply" {
+				if reply_waits
+					&& matches!(render::text(call, "name").as_str(), "reply" | "hand_off")
+				{
 					results.push(tool_result(&render::text(call, "id"), REPLY_WAITS, true));
-					// The reply needs one more model call, even past the budget.
-					self.over_budget_calls = self.over_budget_calls.saturating_sub(1);
 					continue;
 				}
 				results.push(self.run_tool(call, &mut model).await?);
