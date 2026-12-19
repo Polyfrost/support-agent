@@ -425,7 +425,7 @@ pub fn definitions() -> Value {
 			object(
 				&json!({
 					"agent_notes": {"type": "string", "description": "Your notes, at most 40 lines, in English. Replaces the old notes."},
-					"category": {"type": "string"},
+					"category": {"type": "string", "description": "crash, bug, performance, how_to, cosmetics_store, account, feature_request, partnership, appeal or other."},
 					"project_ids": {"type": "array", "items": {"type": "string"}},
 					"tags": {"type": "array", "items": {"type": "string"}},
 					"language": {"type": "string", "description": "en, de, es, fr, pl, pt, tr or ru."},
@@ -449,7 +449,8 @@ pub fn definitions() -> Value {
 		tool(
 			"request_files",
 			"Ask the player for files. The player gets a one-click Send in game and in \
-			 the launcher, and the file's location on Discord.",
+			 the launcher. On Discord the file's location goes under this turn's reply \
+			 in the same message, so don't repeat it there.",
 			object(
 				&json!({
 					"kinds": {"type": "array", "items": {"type": "string", "enum": request_kinds}, "minItems": 1},

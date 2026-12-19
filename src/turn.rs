@@ -192,6 +192,42 @@ fn ends_turn(error: &ToolError) -> bool {
 		|| error.is(409, "not_agent_owned")
 		|| error.is(409, "closed")
 		|| error.is(409, "paused")
+		|| error.is(409, "agent_off")
+}
+
+/// The category and the projects decide whether the agent is on for a ticket.
+/// A snooze puts it on hold, so it waits for the reply like a status does.
+fn moves_ticket(call: &Value) -> bool {
+	let input = &call["input"];
+	(is_set(input, "category") || is_set(input, "project_ids"))
+		&& !["status", "snoozed_until", "snooze_release"]
+			.iter()
+			.any(|key| is_set(input, key))
+}
+
+/// A draft's other actions wait with it, so it has to exist first. A ticket's
+/// first category doesn't wait.
+fn draft_order(call: &Value, uncategorised: bool) -> u8 {
+	match call["name"].as_str() {
+		Some("update_ticket")
+			if uncategorised
+				&& is_set(&call["input"], "category")
+				&& moves_ticket(call) =>
+			0,
+		Some("reply") => 1,
+		_ => 2
+	}
+}
+
+/// The backend refuses to talk to the player before the ticket has a category,
+/// and a sent reply carries the turn's file requests on Discord. A reply sets
+/// the status, so an update that changes it stays where the model put it.
+fn send_order(call: &Value) -> u8 {
+	match call["name"].as_str() {
+		Some("update_ticket") if moves_ticket(call) => 0,
+		Some("request_files") => 1,
+		_ => 2
+	}
 }
 
 fn files_bug(call: &Value) -> bool {
@@ -562,7 +598,8 @@ impl Lookup<'_> {
 			));
 		}
 		let tail_label = ranges.first().map(|(label, _)| label.clone());
-		ranges.extend(GREPS.iter().map(|needle| {
+		let middle = tail_from.is_none_or(|tail_from| tail_from > HEAD_LINES + 1);
+		ranges.extend(GREPS.iter().filter(|_| middle).map(|needle| {
 			let mut range = json!({ "from": HEAD_LINES + 1, "grep": needle });
 			if let Some(tail_from) = tail_from {
 				range["to"] = json!(tail_from - 1);
@@ -865,11 +902,11 @@ impl Turn<'_> {
 			return Ok(None);
 		}
 		let category = render::text(ticket, "category");
-		let query = if category.is_empty() {
-			json!({})
-		} else {
-			json!({ "category": category })
-		};
+		// A macro reply ends the turn before anything could set the category.
+		if category.is_empty() {
+			return Ok(None);
+		}
+		let query = json!({ "category": category });
 		let Some(macros) = self.optional(MACROS, query).await? else {
 			return Ok(None);
 		};
@@ -1366,7 +1403,11 @@ impl Turn<'_> {
 			}
 			let sends = render::text(ticket, "mode") == "send";
 			if sends {
+				calls.sort_by_key(send_order);
 				file_before_reply(&mut calls);
+			} else {
+				let uncategorised = !is_set(ticket, "category");
+				calls.sort_by_key(|call| draft_order(call, uncategorised));
 			}
 			let mut reply_waits = false;
 			let mut results = Vec::with_capacity(calls.len() + 1);
@@ -1795,7 +1836,39 @@ fn trim_middle(text: &str, limit: usize) -> String {
 mod tests {
 	use serde_json::json;
 
-	use super::{file_before_reply, not_filed, tool_result};
+	use super::{draft_order, file_before_reply, not_filed, send_order, tool_result};
+
+	#[test]
+	fn category_and_files_go_before_the_reply() {
+		let mut calls = [
+			json!({ "name": "reply", "input": {} }),
+			json!({ "name": "update_ticket", "input": { "agent_notes": "x" } }),
+			json!({ "name": "request_files", "input": {} }),
+			json!({ "name": "update_ticket", "input": { "category": "crash" } })
+		];
+		calls.sort_by_key(send_order);
+		let names: Vec<_> = calls.iter().map(|call| &call["name"]).collect();
+		assert_eq!(names, [
+			"update_ticket",
+			"request_files",
+			"reply",
+			"update_ticket"
+		]);
+		let resolves = json!({ "name": "update_ticket", "input": { "category": "bug", "status": "resolved" } });
+		assert_eq!(send_order(&resolves), 2);
+		let moves = json!({ "name": "update_ticket", "input": { "project_ids": ["x"] } });
+		assert_eq!(send_order(&moves), 0);
+		let snoozes = json!({ "name": "update_ticket", "input": { "category": "bug", "snoozed_until": "x" } });
+		assert_eq!(send_order(&snoozes), 2);
+	}
+
+	#[test]
+	fn only_a_first_category_goes_before_a_draft() {
+		let reply = json!({ "name": "reply", "input": {} });
+		let sorts = json!({ "name": "update_ticket", "input": { "category": "crash" } });
+		assert!(draft_order(&sorts, true) < draft_order(&reply, true));
+		assert!(draft_order(&sorts, false) > draft_order(&reply, false));
+	}
 
 	#[test]
 	fn filing_goes_right_before_the_reply() {

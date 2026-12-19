@@ -323,6 +323,7 @@ fn ticket_json(
 		"source": case.channel(),
 		"status": "open",
 		"owner": "agent",
+		"mode": "send",
 		"persona": case.persona,
 		"category": case.category,
 		"project_ids": [],
