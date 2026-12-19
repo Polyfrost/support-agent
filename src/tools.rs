@@ -535,7 +535,7 @@ pub fn definitions() -> Value {
 						&json!({
 							"title": {"type": "string", "description": "A short title naming the symptom and where it happens."},
 							"summary": {"type": "string", "description": "One or two sentences."},
-							"steps": {"type": "array", "items": {"type": "string"}, "description": "The steps in order, one per item, or a single \"Unknown; happens on startup\"."},
+							"steps": {"type": "array", "items": {"type": "string"}, "description": "The steps in order, one per item, or a single \"Unknown; happens on startup\". Only steps the player gave or the log shows."},
 							"expected": {"type": "string"},
 							"actual": {"type": "string"},
 							"versions": {"type": "string", "description": "Project, Minecraft, loader, OS, Java, renderer, GPU and launcher versions."},
