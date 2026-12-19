@@ -194,13 +194,33 @@ fn ends_turn(error: &ToolError) -> bool {
 		|| error.is(409, "agent_off")
 }
 
+/// The category and the projects decide whether the agent is on for a ticket.
+fn moves_ticket(call: &Value) -> bool {
+	let input = &call["input"];
+	(is_set(input, "category") || is_set(input, "project_ids"))
+		&& !is_set(input, "status")
+}
+
+/// A draft's other actions wait with it, so it has to exist first. A ticket's
+/// first category doesn't wait.
+fn draft_order(call: &Value, uncategorised: bool) -> u8 {
+	match call["name"].as_str() {
+		Some("update_ticket")
+			if uncategorised
+				&& is_set(&call["input"], "category")
+				&& moves_ticket(call) =>
+			0,
+		Some("reply") => 1,
+		_ => 2
+	}
+}
+
 /// The backend refuses to talk to the player before the ticket has a category,
 /// and a sent reply carries the turn's file requests on Discord. A reply sets
 /// the status, so an update that changes it stays where the model put it.
 fn send_order(call: &Value) -> u8 {
-	let sets = |key: &str| call["input"].get(key).is_some_and(|value| !value.is_null());
 	match call["name"].as_str() {
-		Some("update_ticket") if sets("category") && !sets("status") => 0,
+		Some("update_ticket") if moves_ticket(call) => 0,
 		Some("request_files") => 1,
 		_ => 2
 	}
@@ -1359,8 +1379,8 @@ impl Turn<'_> {
 			if render::text(ticket, "mode") == "send" {
 				calls.sort_by_key(send_order);
 			} else {
-				// A draft's other actions wait with it, so it has to exist first.
-				calls.sort_by_key(|call| render::text(call, "name") != "reply");
+				let uncategorised = !is_set(ticket, "category");
+				calls.sort_by_key(|call| draft_order(call, uncategorised));
 			}
 			let mut results = Vec::with_capacity(calls.len() + 1);
 			for call in &calls {
@@ -1782,7 +1802,7 @@ fn trim_middle(text: &str, limit: usize) -> String {
 mod tests {
 	use serde_json::json;
 
-	use super::send_order;
+	use super::{draft_order, send_order};
 
 	#[test]
 	fn category_and_files_go_before_the_reply() {
@@ -1802,5 +1822,15 @@ mod tests {
 		]);
 		let resolves = json!({ "name": "update_ticket", "input": { "category": "bug", "status": "resolved" } });
 		assert_eq!(send_order(&resolves), 2);
+		let moves = json!({ "name": "update_ticket", "input": { "project_ids": ["x"] } });
+		assert_eq!(send_order(&moves), 0);
+	}
+
+	#[test]
+	fn only_a_first_category_goes_before_a_draft() {
+		let reply = json!({ "name": "reply", "input": {} });
+		let sorts = json!({ "name": "update_ticket", "input": { "category": "crash" } });
+		assert!(draft_order(&sorts, true) < draft_order(&reply, true));
+		assert!(draft_order(&sorts, false) > draft_order(&reply, false));
 	}
 }
