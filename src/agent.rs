@@ -25,8 +25,8 @@ use crate::{
 	tools
 };
 
-pub const PROMPT_VERSION: &str = "agent-v6-2026-12-18";
-const PREVIOUS_PROMPT_VERSION: &str = "agent-v5-2026-12-17";
+pub const PROMPT_VERSION: &str = "agent-v7-2026-12-22";
+const PREVIOUS_PROMPT_VERSION: &str = "agent-v6-2026-12-18";
 const SYSTEM: &str = include_str!("prompts/system.txt");
 const PREVIOUS_SYSTEM: &str = include_str!("prompts/system-previous.txt");
 const PROMPTS: [(&str, &str); 2] = [
@@ -252,6 +252,16 @@ impl Agent {
 		}
 	}
 
+	/// Loop personas skip canned macro replies, which would go out in the stock voice.
+	pub fn loop_voice(&self, prompt_version: &str, persona: Option<&str>) -> bool {
+		prompt_version != PREVIOUS_PROMPT_VERSION
+			&& self
+				.config
+				.personas
+				.get(persona_name(persona))
+				.is_some_and(persona::Persona::is_loop)
+	}
+
 	pub fn system_blocks(
 		&self,
 		prompt_version: &str,
@@ -262,10 +272,7 @@ impl Agent {
 		let timeout = link_approval_timeout_secs
 			.map_or_else(|| self.config.link_approval_timeout.clone(), duration_words);
 		let system = system_text(prompt_version).replace("{{link_approval_timeout}}", &timeout);
-		let name = persona
-			.map(str::trim)
-			.filter(|name| !name.is_empty())
-			.unwrap_or(DEFAULT_PERSONA);
+		let name = persona_name(persona);
 		let own = self.config.personas.get(name);
 		if own.is_none() && !self.config.personas.is_empty() {
 			tracing::warn!(
@@ -273,11 +280,10 @@ impl Agent {
 				"the personas file has no entry for this persona, so it gets the built-in style and no examples"
 			);
 		}
-		let rules = own
-			.and_then(|persona| persona.rules.as_deref())
-			.unwrap_or(DEFAULT_STYLE);
-		let examples = own.map_or(&[][..], |persona| persona.examples.as_slice());
-		let style = own.map_or("", |persona| persona.style.as_str());
+		let latest = prompt_version != PREVIOUS_PROMPT_VERSION;
+		let (rules, style, examples) =
+			own.map_or((None, "", &[][..]), |persona| persona.voice(latest));
+		let rules = rules.unwrap_or(DEFAULT_STYLE);
 		let persona = PERSONA
 			.trim_end()
 			.replace("{{persona_name}}", name)
@@ -370,4 +376,11 @@ pub async fn library(agent: Arc<Agent>, mut shutdown: watch::Receiver<bool>) {
 			_ = shutdown.changed() => return
 		}
 	}
+}
+
+fn persona_name(persona: Option<&str>) -> &str {
+	persona
+		.map(str::trim)
+		.filter(|name| !name.is_empty())
+		.unwrap_or(DEFAULT_PERSONA)
 }

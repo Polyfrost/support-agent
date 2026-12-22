@@ -1464,7 +1464,10 @@ impl Turn<'_> {
 		if let Some(outcome) = self.acknowledge(&ticket).await? {
 			return Ok(outcome);
 		}
-		if let Some(outcome) = self.pick_macro(&ticket, history.as_ref()).await? {
+		let persona = ticket.get("persona").and_then(Value::as_str);
+		if !self.agent.loop_voice(self.prompt_version, persona)
+			&& let Some(outcome) = self.pick_macro(&ticket, history.as_ref()).await?
+		{
 			return Ok(outcome);
 		}
 		let agent = self.agent;
