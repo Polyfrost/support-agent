@@ -34,8 +34,8 @@ impl Model {
 	pub fn id(self) -> &'static str {
 		match self {
 			Self::Haiku => "claude-haiku-5-5",
-			Self::Sonnet => "claude-sonnet-5-5",
-			Self::Opus => "claude-opus-5-5"
+			Self::Sonnet => "claude-sonnet-5-6",
+			Self::Opus => "claude-opus-5-6"
 		}
 	}
 
