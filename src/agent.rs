@@ -1,5 +1,5 @@
 use std::{
-	collections::HashMap,
+	collections::{HashMap, HashSet},
 	sync::{Arc, Mutex, RwLock},
 	time::Duration
 };
@@ -201,6 +201,7 @@ pub struct Agent {
 	pub anthropic: Anthropic,
 	pub keepalive: KeepAlive,
 	pub digests: Mutex<HashMap<String, CachedDigest>>,
+	pub media_seen: Mutex<HashSet<String>>,
 	pub run_id: Uuid,
 	pub repos: Repos,
 	pub http: Client,
@@ -235,6 +236,7 @@ impl Agent {
 			anthropic,
 			keepalive: KeepAlive::default(),
 			digests: Mutex::new(HashMap::new()),
+			media_seen: Mutex::new(HashSet::new()),
 			run_id,
 			repos,
 			http,

@@ -5,6 +5,7 @@ mod config;
 mod eval;
 mod events;
 mod keepalive;
+mod media;
 mod mods;
 mod persona;
 mod render;

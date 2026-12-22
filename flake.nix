@@ -47,6 +47,11 @@
                     commonArgs
                     // {
                         inherit cargoArtifacts;
+                        nativeBuildInputs = [ pkgs.makeWrapper ];
+                        postInstall = ''
+                            wrapProgram $out/bin/support-agent \
+                                --prefix PATH : ${lib.makeBinPath [ pkgs.ffmpeg-headless ]}
+                        '';
                         meta.mainProgram = "support-agent";
                     }
                 );
