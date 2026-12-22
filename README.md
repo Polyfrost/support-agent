@@ -50,11 +50,16 @@ A personas file looks like this:
 		"rules": "Optional. Replaces the built-in style rules.",
 		"examples": "/etc/support-agent/frost-examples.jsonl"
 	},
-	"Support A": "Friendly and brief. Uses the player's name once."
+	"Support A": "Friendly and brief. Uses the player's name once.",
+	"Support B": {
+		"style": "A bit drier.",
+		"rules": "loop",
+		"examples": "/etc/support-agent/loop-examples.jsonl"
+	}
 }
 ```
 
-A persona is a style line, or an object with `style`, `rules` and `examples`. `rules` replaces the built-in style rules in `src/prompts/style.txt`. `examples` is a JSONL file of rated replies pooled from the whole team, never one staff member's messages, one `{"q": "what the player said", "a": "the reply"}` per line (`a` can be a list). Each turn gets the 8 most similar ones. The agent sends them to the model as they are, so take out player names, account details, links to other tickets and anything else about a specific player before adding a line. A persona without its own rules gets the built-in style, and one without its own examples gets none. Personas never borrow Frost's. A ticket whose persona isn't in the file logs a warning.
+A persona is a style line, or an object with `style`, `rules` and `examples`. `rules` replaces the built-in style rules in `src/prompts/style.txt`; `"rules": "loop"` picks the Discord support loop's voice in `src/prompts/style-loop.txt` (lowercase, very short lines, each line sent as its own message). `examples` is a JSONL file of past replies, from the whole team or from one person with their name stripped, one `{"q": "what the player said", "a": "the reply"}` per line (`a` can be a list). Each turn gets the 8 most similar ones. The agent sends them to the model as they are, so take out player names, account details, links to other tickets and anything else about a specific player before adding a line. A persona without its own rules gets the built-in style, and one without its own examples gets none. Personas never borrow Frost's. A ticket whose persona isn't in the file logs a warning. A personas file that can't be read or parsed logs a warning and every persona gets the built-in style; an examples file that can't be read logs a warning and that persona gets no examples; rows whose `a` has no text are skipped with one warning per file. The loop rules and their examples apply only to the latest prompt version, so a run on the previous prompt keeps the built-in style.
 
 ### Replay eval and regression gate
 

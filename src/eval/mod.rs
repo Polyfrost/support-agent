@@ -299,7 +299,7 @@ fn eval_config() -> Result<Config, String> {
 		keys: HashMap::new(),
 		anthropic_url: String::new(),
 		concurrency: 1,
-		personas: config::load_personas().map_err(|error| error.to_string())?,
+		personas: config::load_personas(),
 		link_approval_timeout: config::optional("SUPPORT_AGENT_LINK_APPROVAL_TIMEOUT")
 			.unwrap_or_else(|| "10 minutes".to_owned()),
 		opus_effort: config::opus_effort().map_err(|error| error.to_string())?,

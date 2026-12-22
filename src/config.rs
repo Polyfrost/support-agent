@@ -153,15 +153,28 @@ fn parse_keys(raw: &str) -> Result<HashMap<String, Secret>, ConfigError> {
 	Ok(keys)
 }
 
-pub fn load_personas() -> Result<HashMap<String, Persona>, ConfigError> {
-	let Some(path) = optional("SUPPORT_AGENT_PERSONAS") else {
-		return Ok(HashMap::new());
+pub fn load_personas() -> HashMap<String, Persona> {
+	personas_from(optional("SUPPORT_AGENT_PERSONAS").as_deref())
+}
+
+fn personas_from(path: Option<&str>) -> HashMap<String, Persona> {
+	let Some(path) = path else {
+		return HashMap::new();
 	};
-	let text = fs::read_to_string(&path).map_err(|error| {
-		ConfigError::Invalid("SUPPORT_AGENT_PERSONAS", error.to_string())
-	})?;
-	persona::parse(&text)
-		.map_err(|error| ConfigError::Invalid("SUPPORT_AGENT_PERSONAS", error))
+	match fs::read_to_string(path)
+		.map_err(|error| error.to_string())
+		.and_then(|text| persona::parse(&text))
+	{
+		Ok(personas) => personas,
+		Err(error) => {
+			tracing::warn!(
+				path,
+				%error,
+				"couldn't load SUPPORT_AGENT_PERSONAS, so every persona gets the built-in style"
+			);
+			HashMap::new()
+		}
+	}
 }
 
 fn sentry() -> Result<Option<SentryConfig>, ConfigError> {
@@ -223,7 +236,7 @@ impl Config {
 			keys,
 			anthropic_url,
 			concurrency,
-			personas: load_personas()?,
+			personas: load_personas(),
 			link_approval_timeout: optional("SUPPORT_AGENT_LINK_APPROVAL_TIMEOUT")
 				.unwrap_or_else(|| "10 minutes".to_owned()),
 			opus_effort,
@@ -248,5 +261,19 @@ impl Config {
 			decompiler: optional("SUPPORT_AGENT_DECOMPILER").map(PathBuf::from),
 			sentry: sentry()?
 		})
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::personas_from;
+
+	#[test]
+	fn bad_personas_file_falls_back_to_defaults() {
+		assert!(personas_from(Some("/nonexistent/personas.json")).is_empty());
+		let path = std::env::temp_dir().join(format!("personas-{}.json", std::process::id()));
+		std::fs::write(&path, "{not json").unwrap();
+		assert!(personas_from(path.to_str()).is_empty());
+		std::fs::remove_file(path).unwrap();
 	}
 }

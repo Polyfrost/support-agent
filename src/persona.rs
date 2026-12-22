@@ -12,6 +12,7 @@ const STOP_WORDS: &str = "the and for you your that this with have not its was a
                           or at be if im";
 const EXAMPLE_COUNT: usize = 8;
 const QUESTION_CHARS: usize = 300;
+const LOOP_RULES: &str = include_str!("prompts/style-loop.txt");
 
 #[derive(Debug, Clone, Default)]
 pub struct Persona {
@@ -55,34 +56,36 @@ fn words(text: &str) -> HashSet<String> {
 		.collect()
 }
 
-fn load_examples(path: &str) -> Result<Vec<Example>, String> {
+fn load_examples(path: &str) -> Result<(Vec<Example>, usize), String> {
 	let text = fs::read_to_string(path).map_err(|error| format!("{path}: {error}"))?;
-	text.lines()
-		.filter(|line| !line.trim().is_empty())
-		.enumerate()
-		.map(|(at, line)| {
-			let row: Row = serde_json::from_str(line)
-				.map_err(|error| format!("{path} line {}: {error}", at + 1))?;
-			let replies = match row.a {
-				Value::String(reply) => vec![reply],
-				Value::Array(lines) => lines
-					.into_iter()
-					.filter_map(|line| line.as_str().map(str::to_owned))
-					.collect(),
-				_ => Vec::new()
-			};
-			Ok(Example {
-				words: words(&row.q),
-				question: row.q,
-				replies
-			})
-		})
-		.filter(|example| {
-			example
-				.as_ref()
-				.map_or(true, |example| !example.replies.is_empty())
-		})
-		.collect()
+	let mut examples = Vec::new();
+	let mut dropped = 0;
+	for (at, line) in text.lines().filter(|line| !line.trim().is_empty()).enumerate() {
+		let row: Row = serde_json::from_str(line)
+			.map_err(|error| format!("{path} line {}: {error}", at + 1))?;
+		let mut replies: Vec<String> = match row.a {
+			Value::String(reply) => vec![reply],
+			Value::Array(lines) => lines
+				.into_iter()
+				.filter_map(|line| line.as_str().map(str::to_owned))
+				.collect(),
+			_ => Vec::new()
+		};
+		replies.retain(|reply| !reply.trim().is_empty());
+		if replies.is_empty() {
+			dropped += 1;
+			continue;
+		}
+		examples.push(Example {
+			words: words(&row.q),
+			question: row.q,
+			replies
+		});
+	}
+	if dropped > 0 {
+		tracing::warn!(path, dropped, "skipped example rows with no text replies");
+	}
+	Ok((examples, dropped))
 }
 
 pub fn parse(text: &str) -> Result<HashMap<String, Persona>, String> {
@@ -101,17 +104,40 @@ pub fn parse(text: &str) -> Result<HashMap<String, Persona>, String> {
 					examples
 				} => Persona {
 					style,
-					rules,
-					examples: examples
-						.as_deref()
-						.map(load_examples)
-						.transpose()?
-						.unwrap_or_default()
+					rules: rules.map(|rules| match rules.as_str() {
+						"loop" => LOOP_RULES.to_owned(),
+						_ => rules
+					}),
+					examples: match examples.as_deref().map(load_examples) {
+						Some(Ok((examples, _))) => examples,
+						Some(Err(error)) => {
+							tracing::warn!(
+								persona = name,
+								%error,
+								"couldn't load the examples file, so this persona has none"
+							);
+							Vec::new()
+						}
+						None => Vec::new()
+					}
 				}
 			};
 			Ok((name, persona))
 		})
 		.collect()
+}
+
+impl Persona {
+	pub fn is_loop(&self) -> bool { self.rules.as_deref() == Some(LOOP_RULES) }
+
+	/// The loop voice is written for the latest system prompt, so older prompts get
+	/// the built-in style without its examples.
+	pub fn voice(&self, latest: bool) -> (Option<&str>, &str, &[Example]) {
+		if !latest && self.is_loop() {
+			return (None, "", &[]);
+		}
+		(self.rules.as_deref(), &self.style, &self.examples)
+	}
 }
 
 pub fn similar<'a>(examples: &'a [Example], query: &str) -> Vec<&'a Example> {
@@ -191,7 +217,82 @@ pub fn render_examples(examples: &[&Example]) -> String {
 
 #[cfg(test)]
 mod tests {
-	use super::{parse, similar};
+	use super::{LOOP_RULES, load_examples, parse, similar};
+
+	#[test]
+	fn loop_rules_resolve_by_name() {
+		let personas = parse(
+			r#"{"Support A": {"style": "Dry.", "rules": "loop"}, "B": {"rules": "be brief"}}"#
+		)
+		.unwrap();
+		assert_eq!(personas["Support A"].rules.as_deref(), Some(LOOP_RULES));
+		assert!(LOOP_RULES.contains("its own message"));
+		assert_eq!(personas["B"].rules.as_deref(), Some("be brief"));
+	}
+
+	// Run with LOOP_EXAMPLES=/path/to/loop-examples.jsonl to check a real file.
+	#[test]
+	fn loop_examples_file_loads() {
+		let Ok(path) = std::env::var("LOOP_EXAMPLES") else {
+			return;
+		};
+		let (examples, _) = load_examples(&path).unwrap();
+		assert!(examples.len() > 50, "{} examples", examples.len());
+		assert!(!similar(&examples, "low fps on vulkan").is_empty());
+	}
+
+	fn temp_file(name: &str, text: &str) -> std::path::PathBuf {
+		let dir = std::env::temp_dir().join(format!("persona-{name}-{}", std::process::id()));
+		std::fs::create_dir_all(&dir).unwrap();
+		let path = dir.join("examples.jsonl");
+		std::fs::write(&path, text).unwrap();
+		path
+	}
+
+	#[test]
+	fn wrong_shaped_rows_are_counted() {
+		let path = temp_file(
+			"shape",
+			"{\"q\": \"a\", \"a\": 42}\n{\"q\": \"b\", \"a\": \"ok\"}\n{\"q\": \"c\", \"a\": 			 [1]}\n{\"q\": \"d\", \"a\": [\" \"]}\n"
+		);
+		let (examples, dropped) = load_examples(path.to_str().unwrap()).unwrap();
+		assert_eq!(examples.len(), 1);
+		assert_eq!(dropped, 3);
+	}
+
+	#[test]
+	fn bad_examples_file_keeps_the_persona() {
+		let path = temp_file("good", "{\"q\": \"low fps\", \"a\": \"are you on vulkan\"}\n");
+		let json = format!(
+			r#"{{"A": {{"rules": "loop", "examples": "/nonexistent/x.jsonl"}}, "B": {{"examples": {:?}}}}}"#,
+			path.to_str().unwrap()
+		);
+		let personas = parse(&json).unwrap();
+		assert!(personas["A"].examples.is_empty());
+		assert_eq!(personas["A"].rules.as_deref(), Some(LOOP_RULES));
+		assert_eq!(personas["B"].examples.len(), 1);
+	}
+
+	#[test]
+	fn loop_voice_needs_the_latest_prompt() {
+		let path = temp_file("voice", "{\"q\": \"low fps\", \"a\": \"are you on vulkan\"}\n");
+		let json = format!(
+			r#"{{"A": {{"style": "warm", "rules": "loop", "examples": {path:?}}}, "B": {{"style": "dry", "rules": "be brief", "examples": {path:?}}}}}"#,
+			path = path.to_str().unwrap()
+		);
+		let personas = parse(&json).unwrap();
+		assert!(personas["A"].is_loop() && !personas["B"].is_loop());
+		let (rules, style, examples) = personas["A"].voice(false);
+		assert!(rules.is_none() && style.is_empty() && examples.is_empty());
+		let (rules, style, examples) = personas["A"].voice(true);
+		assert_eq!(rules, Some(LOOP_RULES));
+		assert_eq!(style, "warm");
+		assert_eq!(examples.len(), 1);
+		let (rules, style, examples) = personas["B"].voice(false);
+		assert_eq!(rules, Some("be brief"));
+		assert_eq!(style, "dry");
+		assert_eq!(examples.len(), 1);
+	}
 
 	#[test]
 	fn plain_styles_still_parse() {
