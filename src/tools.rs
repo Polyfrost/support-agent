@@ -31,6 +31,7 @@ pub const BACKEND_TOOLS: &[&str] = &[
 	"screen_support_agent_digest",
 	"support_agent_incidents",
 	"support_agent_attachment_text",
+	"support_agent_attachment_media",
 	"support_agent_articles",
 	"get_support_agent_article",
 	"support_agent_macros",

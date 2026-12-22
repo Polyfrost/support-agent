@@ -17,7 +17,8 @@ use crate::{
 	tools::BACKEND_TOOLS
 };
 
-const NOT_OFFERED: [&str; 5] = [
+const NOT_OFFERED: [&str; 6] = [
+	"support_agent_attachment_media",
 	"support_agent_release_notes",
 	"support_agent_projects",
 	"support_agent_search_code",

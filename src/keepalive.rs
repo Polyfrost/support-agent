@@ -34,6 +34,16 @@ struct Due {
 	body: Value
 }
 
+fn has_image(body: &Value) -> bool {
+	body["messages"]
+		.as_array()
+		.into_iter()
+		.flatten()
+		.filter_map(|message| message["content"].as_array())
+		.flatten()
+		.any(|block| block["type"] == "image")
+}
+
 impl KeepAlive {
 	pub fn remember(
 		&self,
@@ -43,6 +53,10 @@ impl KeepAlive {
 		mut body: Value,
 		last_start: Instant
 	) {
+		// Player images make the request large, not worth an hour of cache refreshes.
+		if has_image(&body) {
+			return;
+		}
 		if let Value::Object(map) = &mut body {
 			map.insert("max_tokens".to_owned(), json!(0));
 			map.remove("stream");
@@ -124,5 +138,31 @@ pub async fn run(agent: std::sync::Arc<Agent>, mut shutdown: watch::Receiver<boo
 			let agent = agent.clone();
 			tokio::spawn(async move { refresh(&agent, due).await });
 		}
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use serde_json::json;
+	use tokio::time::Instant;
+	use uuid::Uuid;
+
+	use super::KeepAlive;
+	use crate::anthropic::Model;
+
+	#[test]
+	fn requests_with_images_are_not_kept_alive() {
+		let keepalive = KeepAlive::default();
+		let image = json!({ "messages": [{ "role": "user", "content": [
+			{ "type": "text", "text": "ticket" },
+			{ "type": "image", "source": { "type": "base64", "media_type": "image/jpeg", "data": "" } }
+		] }] });
+		let text = json!({ "messages": [{ "role": "user", "content": "ticket" }] });
+		let (with, without) = (Uuid::now_v7(), Uuid::now_v7());
+		keepalive.remember(with, "k", Model::Sonnet, image, Instant::now());
+		keepalive.remember(without, "k", Model::Sonnet, text, Instant::now());
+		let entries = keepalive.entries.lock().unwrap();
+		assert!(!entries.contains_key(&with));
+		assert!(entries.contains_key(&without));
 	}
 }

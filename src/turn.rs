@@ -1,7 +1,7 @@
 use std::{collections::HashSet, fmt::Write, sync::Arc, time::Duration};
 
 use chrono::{DateTime, FixedOffset};
-use futures::future::{join, join_all, join3};
+use futures::future::{join_all, join3};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::time::{Instant, timeout, timeout_at};
@@ -11,6 +11,7 @@ use crate::{
 	agent::{self, Agent, CLASSIFY, DIGEST, MACRO},
 	anthropic::{CallError, Message, Model},
 	backend::{CallFailure, ToolError},
+	media,
 	mods::Source,
 	render::{self, Digest, KbArticle, RawSlice, TurnView},
 	spark,
@@ -80,6 +81,8 @@ const KB_MIN_SCORE: u64 = 3;
 const KB_TURN_CHARS: usize = 24_000;
 const KB_ARTICLE_CHARS: usize = 12_000;
 const KB_PREVIEW_CHARS: usize = 1_200;
+const MEDIA_TOKENS: u64 = 24_000;
+const MEDIA_SEEN: usize = 2_000;
 const KB_CUT_NOTE: &str = "[The rest is cut. Read the whole article with read_article.]";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1341,7 +1344,8 @@ impl Turn<'_> {
 		history: Option<&Value>,
 		incidents: Option<&Value>,
 		digests: &[Digest],
-		articles: &[KbArticle]
+		articles: &[KbArticle],
+		media: Vec<Value>
 	) -> Result<Outcome, TurnError> {
 		let notes = render::text(ticket, "agent_notes");
 		let mut model = if self.opus() && opus_issue_open(&notes) {
@@ -1369,8 +1373,15 @@ impl Turn<'_> {
 				&latest_player_words(ticket)
 			);
 		let tools = self.agent.tools().await;
-		let mut messages =
-			vec![json!({ "role": "user", "content": render::turn_message(&view) })];
+		let text = render::turn_message(&view);
+		let content = if media.is_empty() {
+			json!(text)
+		} else {
+			let mut blocks = vec![json!({ "type": "text", "text": text })];
+			blocks.extend(media);
+			json!(blocks)
+		};
+		let mut messages = vec![json!({ "role": "user", "content": content })];
 		let mut budget_noted = false;
 		for _ in 0..MAX_STEPS {
 			if self.used_tokens >= self.budget_tokens {
@@ -1465,30 +1476,76 @@ impl Turn<'_> {
 			return Ok(outcome);
 		}
 		let persona = ticket.get("persona").and_then(Value::as_str);
+		let agent = self.agent;
+		let audit_only = self.audit_only();
+		let wanted = if audit_only {
+			Vec::new()
+		} else {
+			agent.media_seen.lock().map_or_else(
+				|_| Vec::new(),
+				|seen| media::wanted(&ticket, |id| seen.contains(id))
+			)
+		};
+		let new_media = !wanted.is_empty() && agent.backend.has_tool(media::TOOL).await;
 		if !self.agent.loop_voice(self.prompt_version, persona)
+			&& !new_media
 			&& let Some(outcome) = self.pick_macro(&ticket, history.as_ref()).await?
 		{
 			return Ok(outcome);
 		}
-		let agent = self.agent;
-		let audit_only = self.audit_only();
-		let (digests, articles) = join(Box::pin(self.digest_logs(&ticket)), async {
-			if audit_only {
-				Vec::new()
-			} else {
-				kb_articles(agent, &ticket).await
-			}
-		})
+		let allowance =
+			MEDIA_TOKENS.min(self.budget_tokens.saturating_sub(self.used_tokens));
+		let turn_id = self.turn_id;
+		let (digests, articles, loaded) = join3(
+			Box::pin(self.digest_logs(&ticket)),
+			async {
+				if audit_only {
+					Vec::new()
+				} else {
+					kb_articles(agent, &ticket).await
+				}
+			},
+			timeout(
+				TOOL_LIMIT,
+				media::read(
+					&agent.backend,
+					&agent.http,
+					turn_id,
+					wanted,
+					allowance,
+					ends_turn
+				)
+			)
+		)
 		.await;
 		let digests = digests?;
-		self.converse(
-			&ticket,
-			history.as_ref(),
-			incidents.as_ref(),
-			&digests,
-			&articles
-		)
-		.await
+		let loaded = match loaded {
+			Ok(Ok(loaded)) => loaded,
+			Ok(Err(_)) => return Err(TurnError::Stale),
+			Err(_) => {
+				tracing::info!(ticket = %self.ticket_id, "the player's media took too long, leaving it out");
+				media::Loaded::default()
+			}
+		};
+		let outcome = self
+			.converse(
+				&ticket,
+				history.as_ref(),
+				incidents.as_ref(),
+				&digests,
+				&articles,
+				loaded.blocks
+			)
+			.await?;
+		// Only after a finished turn, so a failed or stale one shows the media again.
+		if let Ok(mut seen) = agent.media_seen.lock() {
+			// shortcut: forgets everything at the cap, so old media can show once more.
+			if seen.len() >= MEDIA_SEEN {
+				seen.clear();
+			}
+			seen.extend(loaded.ids);
+		}
+		Ok(outcome)
 	}
 
 	async fn switch_key(&mut self) -> Result<(), TurnError> {
