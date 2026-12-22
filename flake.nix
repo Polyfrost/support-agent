@@ -48,6 +48,8 @@
                     // {
                         inherit cargoArtifacts;
                         nativeBuildInputs = [ pkgs.makeWrapper ];
+                        # reqwest refuses to build a client in the sandbox without a CA bundle, which fails the tests.
+                        SSL_CERT_FILE = "${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt";
                         postInstall = ''
                             wrapProgram $out/bin/support-agent \
                                 --prefix PATH : ${lib.makeBinPath [ pkgs.ffmpeg-headless ]}
