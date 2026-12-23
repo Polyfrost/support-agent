@@ -1209,6 +1209,9 @@ fn report(id: &str, data: &[u8]) -> Result<String, String> {
 	}
 	let _ = writeln!(out, "capture: {}", capture.join(", "));
 	system_lines(&mut out, &meta);
+	if !is_async_sampler {
+		let _ = writeln!(out, "hint: java sampler in use; beware of safepoint bias");
+	}
 
 	let mut mods: Vec<(String, String, bool)> = meta
 		.map(13)
@@ -1591,6 +1594,7 @@ mod tests {
 			"spark profile sampleProf: Fabric 0.19.5, MC 26.2, client",
 			"capture: 40s, java sampler every 4ms, tps 20.0, mspt 2.72 avg / 8 max, \
 			 entities 11",
+			"hint: java sampler in use; beware of safepoint bias",
 			"CPU Intel Core i0-0000G0 (8 threads, process 26%)",
 			"RAM 7.4/8.3 GB (90%)",
 			"heap 0.8/1.4/3.2 GB",
