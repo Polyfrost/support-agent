@@ -295,14 +295,14 @@ pub fn definitions() -> Value {
 		),
 		tool(
 			"read_spark",
-			"Analyse a spark profiler link (spark.lucko.me or bytebin.lucko.me). Use it \
-			 on any FPS, lag, stutter or TPS ticket that has a spark link, before \
-			 asking for anything else. Returns the platform, mods, system and JVM \
-			 flags, the render or server thread's top frames, cost per mod, render \
-			 passes, whether the capture was taken in the main menu or lobby instead of \
-			 in a world, and known problems such as a mod's optimisation turned off by \
-			 another mod (PASS-THROUGH). The figures are evidence for you, not text to \
-			 paste to the player.",
+			"Analyse a spark profiler link (spark.lucko.me, spark-usercontent.lucko.me, \
+			 or bytebin.lucko.me). Use it on any FPS, lag, stutter or TPS ticket that \
+			 has a spark link, before asking for anything else. Returns the platform, \
+			 mods, system and JVM flags, the render or server thread's top frames, cost \
+			 per mod, render passes, whether the capture was taken in the main menu or \
+			 lobby instead of in a world, and known problems such as a mod's \
+			 optimisation turned off by another mod (PASS-THROUGH). The figures are \
+			 evidence for you, not text to paste to the player.",
 			object(
 				&json!({"url": {"type": "string", "description": "The spark link, such as https://spark.lucko.me/AbCd1234."}}),
 				&["url"]

@@ -13,7 +13,7 @@ use tokio::task::spawn_blocking;
 
 use crate::mods::{USER_AGENT, read_capped};
 
-const BYTEBIN: &str = "https://bytebin.lucko.me/";
+const USERCONTENT: &str = "https://spark-usercontent.lucko.me/";
 const SAMPLER_TYPE: &str = "application/x-spark-sampler";
 const MAX_BYTES: usize = 8 * 1024 * 1024;
 const MAX_FIELDS: usize = 1_000_000;
@@ -1362,7 +1362,7 @@ fn profile_id(url: &str) -> Option<&str> {
 		.unwrap_or(url);
 	let rest = rest.split(['?', '#']).next()?.trim_end_matches('/');
 	let id = match rest.split_once('/') {
-		Some(("spark.lucko.me" | "bytebin.lucko.me", id)) => id,
+		Some(("spark.lucko.me" | "spark-usercontent.lucko.me" | "bytebin.lucko.me", id)) => id,
 		Some(_) => return None,
 		None => rest
 	};
@@ -1374,7 +1374,7 @@ pub async fn read(http: &Client, url: &str) -> Result<String, String> {
 	let id = profile_id(url)
 		.ok_or("Give a spark link, such as https://spark.lucko.me/AbCd1234.")?;
 	let response = http
-		.get(format!("{BYTEBIN}{id}"))
+		.get(format!("{USERCONTENT}{id}"))
 		.header(header::USER_AGENT, USER_AGENT)
 		.timeout(DOWNLOAD_LIMIT)
 		.send()
@@ -1389,7 +1389,7 @@ pub async fn read(http: &Client, url: &str) -> Result<String, String> {
 		);
 	}
 	if !response.status().is_success() {
-		return Err(format!("bytebin answered {}", response.status()));
+		return Err(format!("spark-usercontent answered {}", response.status()));
 	}
 	let kind = response
 		.headers()
@@ -1443,6 +1443,10 @@ mod tests {
 	fn links_are_checked() {
 		assert_eq!(
 			profile_id("https://spark.lucko.me/sampleProf"),
+			Some("sampleProf")
+		);
+		assert_eq!(
+			profile_id("spark-usercontent.lucko.me/sampleProf/"),
 			Some("sampleProf")
 		);
 		assert_eq!(
