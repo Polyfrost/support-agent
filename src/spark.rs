@@ -1177,13 +1177,10 @@ fn report(id: &str, data: &[u8]) -> Result<String, String> {
 	}
 	#[expect(clippy::cast_precision_loss, reason = "display only")]
 	let interval = meta.int(3).unwrap_or(0) as f64 / 1000.0;
+	let is_async_sampler = meta.int(16) == Some(1);
 	capture.push(format!(
 		"{} sampler every {interval}ms",
-		if meta.int(16) == Some(1) {
-			"async"
-		} else {
-			"java"
-		}
+		if is_async_sampler { "async" } else { "java" }
 	));
 	let sampler = meta.int(15).unwrap_or(0);
 	let not_cpu = sampler != 0;
@@ -1271,6 +1268,11 @@ fn report(id: &str, data: &[u8]) -> Result<String, String> {
 		.iter()
 		.map(|thread| thread.text(1).unwrap_or_default())
 		.collect();
+	let no_threads_advice = if is_async_sampler {
+		"The profile has no threads; ask the user to try again with --force-java-sampler."
+	} else {
+		"The profile has no threads; ask the user to try again without --thread."
+	};
 	let focus = CLIENT_THREADS
 		.iter()
 		.chain(&["Server thread"])
@@ -1279,7 +1281,7 @@ fn report(id: &str, data: &[u8]) -> Result<String, String> {
 			(0..threads.len())
 				.max_by(|a, b| wall(&threads[*a]).total_cmp(&wall(&threads[*b])))
 		})
-		.ok_or("The profile has no threads.")?;
+		.ok_or(no_threads_advice)?;
 	let thread = Thread::build(&threads[focus], &sources)?;
 	let name = &names[focus];
 	let client = CLIENT_THREADS.contains(&name.as_str());
