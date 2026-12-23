@@ -17,7 +17,7 @@ pub const LOCAL_TOOLS: &[&str] = &[
 	"read_sentry_issue",
 	"inspect_mod",
 	"read_mod_file",
-	"decompile_class"
+	"decompile_class",
 ];
 
 pub const BACKEND_TOOLS: &[&str] = &[
@@ -54,7 +54,7 @@ pub const BACKEND_TOOLS: &[&str] = &[
 	"support_agent_link_issue",
 	"support_agent_handoff",
 	"support_agent_incident_candidate",
-	"support_agent_kb_gap"
+	"support_agent_kb_gap",
 ];
 
 const ROUTED: &[(&str, &str)] = &[
@@ -80,8 +80,11 @@ const ROUTED: &[(&str, &str)] = &[
 	("file_issue", "support_agent_file_issue"),
 	("link_issue", "support_agent_link_issue"),
 	("hand_off", "support_agent_handoff"),
-	("report_incident_candidate", "support_agent_incident_candidate"),
-	("record_kb_gap", "support_agent_kb_gap")
+	(
+		"report_incident_candidate",
+		"support_agent_incident_candidate",
+	),
+	("record_kb_gap", "support_agent_kb_gap"),
 ];
 
 pub fn offered(definitions: &Value, backend: &HashSet<String>) -> Value {
@@ -98,7 +101,7 @@ pub fn offered(definitions: &Value, backend: &HashSet<String>) -> Value {
 					.is_none_or(|(_, route)| backend.contains(*route))
 			})
 			.cloned()
-			.collect()
+			.collect(),
 	)
 }
 
@@ -107,13 +110,13 @@ pub enum Kind {
 	Read,
 	Write,
 	Reply,
-	Handoff
+	Handoff,
 }
 
 pub struct Route {
 	pub tool: &'static str,
 	pub arguments: Value,
-	pub kind: Kind
+	pub kind: Kind,
 }
 
 fn object(properties: &Value, required: &[&str]) -> Value {
@@ -485,9 +488,10 @@ pub fn definitions() -> Value {
 			"join_incident",
 			"Join this ticket to an active incident. The backend sends the incident's \
 			 message, so don't repeat it.",
-			object(&json!({"incident_id": {"type": "string"}}), &[
-				"incident_id"
-			])
+			object(
+				&json!({"incident_id": {"type": "string"}}),
+				&["incident_id"]
+			)
 		),
 		tool(
 			"track_issues",
@@ -627,12 +631,12 @@ fn ticket_write(
 	ticket_id: Uuid,
 	turn_id: Uuid,
 	body: Map<String, Value>,
-	kind: Kind
+	kind: Kind,
 ) -> Route {
 	Route {
 		tool,
 		arguments: json!({ "id": ticket_id, "body": with_turn(body, turn_id) }),
-		kind
+		kind,
 	}
 }
 
@@ -640,7 +644,7 @@ fn read(tool: &'static str, arguments: Map<String, Value>) -> Route {
 	Route {
 		tool,
 		arguments: Value::Object(arguments),
-		kind: Kind::Read
+		kind: Kind::Read,
 	}
 }
 
@@ -652,8 +656,9 @@ pub fn route(name: &str, input: &Value, ticket_id: Uuid, turn_id: Uuid) -> Optio
 			arguments.insert("turn_id".to_owned(), json!(turn_id));
 			read("support_agent_attachment_text", arguments)
 		}
-		"search_articles" =>
-			read("support_agent_articles", pick(input, &["q", "category"])),
+		"search_articles" => {
+			read("support_agent_articles", pick(input, &["q", "category"]))
+		}
 		"read_article" => {
 			let mut arguments = Map::new();
 			arguments.insert("id".to_owned(), input.get("article_id")?.clone());
@@ -671,8 +676,9 @@ pub fn route(name: &str, input: &Value, ticket_id: Uuid, turn_id: Uuid) -> Optio
 			arguments.insert("project".to_owned(), input.get("project_id")?.clone());
 			read("support_agent_release_notes", arguments)
 		}
-		"search_issues" =>
-			read("support_agent_search_issues", pick(input, &["repo", "q"])),
+		"search_issues" => {
+			read("support_agent_search_issues", pick(input, &["repo", "q"]))
+		}
 		"track_issues" => Route {
 			tool: "support_agent_issues",
 			arguments: json!({
@@ -682,7 +688,7 @@ pub fn route(name: &str, input: &Value, ticket_id: Uuid, turn_id: Uuid) -> Optio
 					"issues": input.get("issues")?
 				}
 			}),
-			kind: Kind::Write
+			kind: Kind::Write,
 		},
 		"search_findings" => read("support_agent_findings", pick(input, &["q"])),
 		"read_findings" => read("support_agent_findings", pick(input, &["key"])),
@@ -696,54 +702,57 @@ pub fn route(name: &str, input: &Value, ticket_id: Uuid, turn_id: Uuid) -> Optio
 					"turn_id": turn_id
 				}
 			}),
-			kind: Kind::Write
+			kind: Kind::Write,
 		},
 		"reply" => ticket_write(
 			"support_agent_reply",
 			ticket_id,
 			turn_id,
 			pick(input, &["content", "macro_id", "article_id", "offers_fix"]),
-			Kind::Reply
+			Kind::Reply,
 		),
 		"add_note" => ticket_write(
 			"support_agent_note",
 			ticket_id,
 			turn_id,
 			pick(input, &["content"]),
-			Kind::Write
+			Kind::Write,
 		),
 		"update_ticket" => ticket_write(
 			"update_support_agent_ticket",
 			ticket_id,
 			turn_id,
-			pick(input, &[
-				"agent_notes",
-				"category",
-				"project_ids",
-				"tags",
-				"language",
-				"priority",
-				"status",
-				"resolution",
-				"resolution_detail",
-				"snoozed_until",
-				"snooze_release"
-			]),
-			Kind::Write
+			pick(
+				input,
+				&[
+					"agent_notes",
+					"category",
+					"project_ids",
+					"tags",
+					"language",
+					"priority",
+					"status",
+					"resolution",
+					"resolution_detail",
+					"snoozed_until",
+					"snooze_release",
+				],
+			),
+			Kind::Write,
 		),
 		"request_files" => ticket_write(
 			"support_agent_requests",
 			ticket_id,
 			turn_id,
 			pick(input, &["kinds"]),
-			Kind::Write
+			Kind::Write,
 		),
 		"add_release_watch" => ticket_write(
 			"support_agent_add_release_watch",
 			ticket_id,
 			turn_id,
 			pick(input, &["project_id", "mod_id", "version", "message"]),
-			Kind::Write
+			Kind::Write,
 		),
 		"remove_release_watch" => Route {
 			tool: "support_agent_remove_release_watch",
@@ -752,49 +761,49 @@ pub fn route(name: &str, input: &Value, ticket_id: Uuid, turn_id: Uuid) -> Optio
 				"watch_id": input.get("watch_id")?,
 				"turn_id": turn_id
 			}),
-			kind: Kind::Write
+			kind: Kind::Write,
 		},
 		"join_incident" => ticket_write(
 			"support_agent_join_incident",
 			ticket_id,
 			turn_id,
 			pick(input, &["incident_id"]),
-			Kind::Write
+			Kind::Write,
 		),
 		"escalate" => ticket_write(
 			"support_agent_escalate",
 			ticket_id,
 			turn_id,
 			pick(input, &["question"]),
-			Kind::Write
+			Kind::Write,
 		),
 		"file_issue" => ticket_write(
 			"support_agent_file_issue",
 			ticket_id,
 			turn_id,
 			pick(input, &["repo", "fields", "key"]),
-			Kind::Write
+			Kind::Write,
 		),
 		"link_issue" => ticket_write(
 			"support_agent_link_issue",
 			ticket_id,
 			turn_id,
 			pick(input, &["issue_id", "repo", "number", "key"]),
-			Kind::Write
+			Kind::Write,
 		),
 		"hand_off" => ticket_write(
 			"support_agent_handoff",
 			ticket_id,
 			turn_id,
 			pick(input, &["reason", "summary"]),
-			Kind::Handoff
+			Kind::Handoff,
 		),
 		"report_incident_candidate" => Route {
 			tool: "support_agent_incident_candidate",
 			arguments: json!({
 				"body": { "ticket_ids": [ticket_id], "summary": input.get("summary")? }
 			}),
-			kind: Kind::Write
+			kind: Kind::Write,
 		},
 		"record_kb_gap" => Route {
 			tool: "support_agent_kb_gap",
@@ -805,8 +814,8 @@ pub fn route(name: &str, input: &Value, ticket_id: Uuid, turn_id: Uuid) -> Optio
 					"topic": input.get("topic")
 				}
 			}),
-			kind: Kind::Write
+			kind: Kind::Write,
 		},
-		_ => return None
+		_ => return None,
 	})
 }

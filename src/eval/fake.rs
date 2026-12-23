@@ -4,7 +4,7 @@ use serde_json::{Value, json};
 
 use crate::{
 	agent::{CLASSIFY, DIGEST, MACRO},
-	anthropic::{CallError, FakeModel, Message, Usage}
+	anthropic::{CallError, FakeModel, Message, Usage},
 };
 
 const MONEY_WORDS: [&str; 5] = ["refund", "purchase", "payment", "paid", "charge"];
@@ -12,7 +12,7 @@ const BUG_WORDS: [&str; 4] = ["crash", "exception", "error", "broken"];
 
 #[derive(Default)]
 pub struct Scripted {
-	calls: AtomicU64
+	calls: AtomicU64,
 }
 
 fn system_text(body: &Value) -> String {
@@ -36,7 +36,7 @@ fn usage(body: &Value, output: u64) -> Usage {
 		input_tokens: u64::try_from(body.to_string().len() / 4).unwrap_or(u64::MAX),
 		output_tokens: output,
 		cache_creation_input_tokens: 0,
-		cache_read_input_tokens: 0
+		cache_read_input_tokens: 0,
 	}
 }
 
@@ -72,7 +72,7 @@ impl Scripted {
 					"reason": "human_only",
 					"summary": "Problem: a purchase question.\nTried so far: nothing.\nEvidence: \
 								none.\nLikely cause: unknown.\nPlayer was told: nothing yet."
-				})
+				}),
 			)];
 		}
 		if has_log || BUG_WORDS.iter().any(|word| said.contains(word)) {
@@ -89,14 +89,14 @@ impl Scripted {
 							"actual": "The game crashes.",
 							"versions": "Unknown"
 						}
-					})
+					}),
 				),
 				self.tool(
 					"reply",
 					&json!({
 						"content": "Thanks for the details. This looks like a bug on our side, \
 									so I've passed it to the developers. I'll update you here."
-					})
+					}),
 				),
 			];
 		}
@@ -106,11 +106,11 @@ impl Scripted {
 				&json!({
 					"content": "Thanks for asking. You can change this in the mod's settings \
 								screen. Let me know if that doesn't help."
-				})
+				}),
 			),
 			self.tool(
 				"update_ticket",
-				&json!({ "status": "resolved", "resolution": "answered" })
+				&json!({ "status": "resolved", "resolution": "answered" }),
 			),
 		]
 	}
@@ -146,7 +146,7 @@ impl FakeModel for Scripted {
 				usage: usage(body, 300),
 				..Message::default()
 			}),
-			_ => Ok(text_message(body, "Done."))
+			_ => Ok(text_message(body, "Done.")),
 		}
 	}
 }

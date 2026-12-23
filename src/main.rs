@@ -17,12 +17,7 @@ mod tools;
 mod turn;
 
 use std::{
-	collections::HashSet,
-	env,
-	io::stderr,
-	process::ExitCode,
-	sync::Arc,
-	time::Duration
+	collections::HashSet, env, io::stderr, process::ExitCode, sync::Arc, time::Duration,
 };
 
 use reqwest::{Client, StatusCode};
@@ -36,7 +31,7 @@ use crate::{
 	anthropic::Anthropic,
 	backend::{Backend, RUN_HEADER, TOKEN_HEADER, TOKEN_HINT},
 	config::Config,
-	scheduler::Scheduler
+	scheduler::Scheduler,
 };
 
 const TOOL_CHECK: Duration = Duration::from_mins(5);
@@ -102,7 +97,11 @@ async fn probe(agent: &Agent) -> Result<(), String> {
 		.json::<Value>()
 		.await
 		.ok()
-		.and_then(|body| body.get("message").and_then(Value::as_str).map(str::to_owned))
+		.and_then(|body| {
+			body.get("message")
+				.and_then(Value::as_str)
+				.map(str::to_owned)
+		})
 		.unwrap_or_default();
 	match status {
 		StatusCode::FORBIDDEN if message.contains("is off") => {
@@ -218,7 +217,7 @@ async fn main() -> ExitCode {
 	let anthropic = Anthropic::new(
 		http.clone(),
 		config.anthropic_url.clone(),
-		config.keys.clone()
+		config.keys.clone(),
 	);
 	let agent = Arc::new(Agent::new(config, backend, anthropic, http.clone(), run_id));
 	tracing::info!(
@@ -242,13 +241,13 @@ async fn main() -> ExitCode {
 		http,
 		run_id,
 		stopped.clone(),
-		stream_up
+		stream_up,
 	));
 	let poll = tokio::spawn(events::poll(
 		agent.clone(),
 		scheduler.clone(),
 		stopped.clone(),
-		stream_state
+		stream_state,
 	));
 	let keepalive = tokio::spawn(keepalive::run(agent.clone(), stopped.clone()));
 	let library = tokio::spawn(agent::library(agent.clone(), stopped.clone()));

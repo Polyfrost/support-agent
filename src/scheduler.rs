@@ -1,20 +1,20 @@
 use std::{
 	collections::{HashMap, HashSet},
 	sync::{Arc, Mutex},
-	time::Duration
+	time::Duration,
 };
 
 use tokio::{
 	sync::{Notify, Semaphore, watch},
 	task::JoinSet,
-	time::{Instant, sleep_until, timeout}
+	time::{Instant, sleep_until, timeout},
 };
 use uuid::Uuid;
 
 use crate::{
 	agent::Agent,
 	events,
-	turn::{self, Disposition}
+	turn::{self, Disposition},
 };
 
 const RETRY_AFTER_FAILURE: Duration = Duration::from_secs(5);
@@ -26,13 +26,13 @@ struct Slot {
 	running: bool,
 	retried: bool,
 	recheck: bool,
-	wake: Option<String>
+	wake: Option<String>,
 }
 
 pub struct Scheduler {
 	slots: Mutex<HashMap<Uuid, Slot>>,
 	wake: Notify,
-	only: Option<HashSet<Uuid>>
+	only: Option<HashSet<Uuid>>,
 }
 
 impl Scheduler {
@@ -40,7 +40,7 @@ impl Scheduler {
 		Self {
 			slots: Mutex::default(),
 			wake: Notify::new(),
-			only
+			only,
 		}
 	}
 
@@ -89,7 +89,7 @@ impl Scheduler {
 		ticket_id: Uuid,
 		due: Instant,
 		recheck: bool,
-		wake: Option<String>
+		wake: Option<String>,
 	) {
 		if let Ok(mut slots) = self.slots.lock() {
 			let slot = slots.entry(ticket_id).or_default();
@@ -161,7 +161,7 @@ fn add_wake(slot: &mut Option<String>, wake: Option<String>) {
 pub async fn run(
 	agent: Arc<Agent>,
 	scheduler: Arc<Scheduler>,
-	mut shutdown: watch::Receiver<bool>
+	mut shutdown: watch::Receiver<bool>,
 ) {
 	let permits = Arc::new(Semaphore::new(agent.config.concurrency));
 	let mut tasks = JoinSet::new();

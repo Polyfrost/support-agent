@@ -6,14 +6,14 @@ use reqwest::{Client, StatusCode, header::ACCEPT};
 use serde_json::{Value, json};
 use tokio::{
 	sync::watch,
-	time::{Instant, sleep, timeout}
+	time::{Instant, sleep, timeout},
 };
 use uuid::Uuid;
 
 use crate::{
 	agent::Agent,
 	backend::{RUN_HEADER, TOKEN_HEADER, TOKEN_HINT},
-	scheduler::Scheduler
+	scheduler::Scheduler,
 };
 
 const IDLE_LIMIT: Duration = Duration::from_secs(90);
@@ -26,7 +26,7 @@ const EVENTS: [&str; 7] = [
 	"incident_updated",
 	"solve_check",
 	"audit",
-	"wake"
+	"wake",
 ];
 
 fn due_at(ready_at: Option<&Value>) -> Instant {
@@ -47,7 +47,7 @@ fn wake_of(kind: Option<&str>, data: &Value, key: &str) -> Option<String> {
 	match kind {
 		Some("audit") => Some("audit".to_owned()),
 		Some("wake") => data.get(key).and_then(Value::as_str).map(str::to_owned),
-		_ => None
+		_ => None,
 	}
 }
 
@@ -62,7 +62,7 @@ pub async fn still_waiting(agent: &Agent, ticket_id: Uuid) -> bool {
 		Ok(work) => work.as_array().is_some_and(|items| {
 			items.iter().any(|item| ticket_of(item) == Some(ticket_id))
 		}),
-		Err(_) => true
+		Err(_) => true,
 	}
 }
 
@@ -82,7 +82,7 @@ pub async fn catch_up(agent: &Agent, scheduler: &Scheduler) {
 				if scheduler.schedule(
 					ticket_id,
 					due_at(ready),
-					wake_of(reason, item, "wake")
+					wake_of(reason, item, "wake"),
 				) {
 					picked += 1;
 				}
@@ -91,7 +91,7 @@ pub async fn catch_up(agent: &Agent, scheduler: &Scheduler) {
 				tracing::info!(tickets = picked, "picked up waiting tickets");
 			}
 		}
-		Err(error) => tracing::warn!(%error, "couldn't read the agent's work list")
+		Err(error) => tracing::warn!(%error, "couldn't read the agent's work list"),
 	}
 }
 
@@ -123,7 +123,7 @@ fn dispatch(name: &str, data: &str, scheduler: &Scheduler) -> bool {
 struct Parser {
 	buffer: String,
 	event: String,
-	data: String
+	data: String,
 }
 
 impl Parser {
@@ -168,7 +168,7 @@ async fn listen(
 	http: &Client,
 	run_id: Uuid,
 	shutdown: &mut watch::Receiver<bool>,
-	stream: &watch::Sender<bool>
+	stream: &watch::Sender<bool>,
 ) -> Result<(), String> {
 	let url = format!("{}/v1/agent/support/events", agent.config.backend_url);
 	let response = http
@@ -186,7 +186,11 @@ async fn listen(
 			.json::<Value>()
 			.await
 			.ok()
-			.and_then(|body| body.get("message").and_then(Value::as_str).map(str::to_owned))
+			.and_then(|body| {
+				body.get("message")
+					.and_then(Value::as_str)
+					.map(str::to_owned)
+			})
 			.unwrap_or_default();
 		if message.contains("is off") {
 			return Err(format!("the event stream answered {status}: {message}"));
@@ -215,7 +219,7 @@ async fn listen(
 			Err(_) => return Err("the event stream went quiet".to_owned()),
 			Ok(None) => return Err("the event stream ended".to_owned()),
 			Ok(Some(Err(error))) => return Err(error.without_url().to_string()),
-			Ok(Some(Ok(chunk))) => chunk
+			Ok(Some(Ok(chunk))) => chunk,
 		};
 		let mut resync = false;
 		parser.push(&chunk, |name, data| {
@@ -236,7 +240,7 @@ pub async fn run(
 	http: Client,
 	run_id: Uuid,
 	mut shutdown: watch::Receiver<bool>,
-	stream: watch::Sender<bool>
+	stream: watch::Sender<bool>,
 ) {
 	let mut backoff = Duration::from_secs(1);
 	loop {
@@ -249,7 +253,7 @@ pub async fn run(
 		stream.send_replace(false);
 		match listened {
 			Ok(()) => return,
-			Err(error) => tracing::warn!(%error, "lost the event stream")
+			Err(error) => tracing::warn!(%error, "lost the event stream"),
 		}
 		if connected_at.elapsed() > MAX_BACKOFF {
 			backoff = Duration::from_secs(1);
@@ -266,7 +270,7 @@ pub async fn poll(
 	agent: Arc<Agent>,
 	scheduler: Arc<Scheduler>,
 	mut shutdown: watch::Receiver<bool>,
-	mut stream: watch::Receiver<bool>
+	mut stream: watch::Receiver<bool>,
 ) {
 	loop {
 		let wait = if *stream.borrow_and_update() {

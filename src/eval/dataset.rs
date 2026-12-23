@@ -1,7 +1,7 @@
 use std::{
 	collections::{BTreeMap, HashSet},
 	fs,
-	path::{Path, PathBuf}
+	path::{Path, PathBuf},
 };
 
 use chrono::{DateTime, Datelike, FixedOffset};
@@ -18,7 +18,7 @@ pub const ROOT_CAUSES: [&str; 10] = [
 	"spam",
 	"not_support",
 	"duplicate",
-	"unclear"
+	"unclear",
 ];
 
 #[derive(Debug, Clone, Deserialize)]
@@ -27,7 +27,7 @@ pub struct PlayerMessage {
 	#[serde(default)]
 	pub at: Option<DateTime<FixedOffset>>,
 	#[serde(default)]
-	pub attachments: Vec<String>
+	pub attachments: Vec<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -39,7 +39,7 @@ pub struct Attachment {
 	#[serde(default)]
 	pub text: Option<String>,
 	#[serde(default)]
-	pub path: Option<PathBuf>
+	pub path: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -54,7 +54,7 @@ pub struct Expected {
 	#[serde(default)]
 	pub mod_name: Option<String>,
 	#[serde(default)]
-	pub bundled: bool
+	pub bundled: bool,
 }
 
 impl Expected {
@@ -72,10 +72,11 @@ impl Expected {
 			"third_party_mod" => &["third_party_mod"],
 			"competitor" => &["unsupported", "third_party_mod"],
 			"user_error" => &["user_error", "answered", "self_resolved"],
-			"perf" | "environment" =>
-				&["player_setup", "user_error", "answered", "self_resolved"],
+			"perf" | "environment" => {
+				&["player_setup", "user_error", "answered", "self_resolved"]
+			}
 			"spam" | "not_support" => &["not_support"],
-			_ => return None
+			_ => return None,
 		};
 		Some(accepted.iter().map(|name| (*name).to_owned()).collect())
 	}
@@ -106,7 +107,7 @@ pub struct Case {
 	pub messages: Vec<PlayerMessage>,
 	#[serde(default)]
 	pub attachments: Vec<Attachment>,
-	pub expected: Expected
+	pub expected: Expected,
 }
 
 impl Case {

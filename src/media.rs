@@ -4,7 +4,7 @@ use std::{
 	io::ErrorKind,
 	path::{Path, PathBuf},
 	process::{Output, Stdio},
-	time::Duration
+	time::Duration,
 };
 
 use futures::future::join_all;
@@ -14,14 +14,14 @@ use tokio::{
 	io::{self, AsyncReadExt},
 	process::Command,
 	sync::Semaphore,
-	time::timeout
+	time::timeout,
 };
 use uuid::Uuid;
 
 use crate::{
 	backend::{Backend, CallFailure, ToolError},
 	mods::read_capped,
-	render
+	render,
 };
 
 pub const TOOL: &str = "support_agent_attachment_media";
@@ -47,7 +47,7 @@ const IMAGE_TOKENS: u64 = 4_784;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
 	Image,
-	Video
+	Video,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -55,7 +55,7 @@ pub struct Wanted {
 	pub id: String,
 	pub kind: Kind,
 	pub name: String,
-	pub message: String
+	pub message: String,
 }
 
 pub struct Image {
@@ -63,13 +63,13 @@ pub struct Image {
 	media_type: &'static str,
 	bytes: Vec<u8>,
 	width: u32,
-	height: u32
+	height: u32,
 }
 
 #[derive(Default)]
 pub struct Loaded {
 	pub blocks: Vec<Value>,
-	pub ids: Vec<String>
+	pub ids: Vec<String>,
 }
 
 fn kind(file: &Value) -> Option<Kind> {
@@ -132,7 +132,7 @@ pub fn wanted(ticket: &Value, seen: impl Fn(&str) -> bool) -> Vec<Wanted> {
 		}
 		let (count, cap) = match kind {
 			Kind::Image => (&mut images, MAX_IMAGES),
-			Kind::Video => (&mut videos, MAX_VIDEOS)
+			Kind::Video => (&mut videos, MAX_VIDEOS),
 		};
 		if *count >= cap {
 			continue;
@@ -142,7 +142,7 @@ pub fn wanted(ticket: &Value, seen: impl Fn(&str) -> bool) -> Vec<Wanted> {
 			id,
 			kind,
 			name: render::text(file, "file_name"),
-			message
+			message,
 		});
 	}
 	picked.reverse();
@@ -172,7 +172,7 @@ pub fn image_info(bytes: &[u8]) -> Option<(&'static str, u32, u32)> {
 				((packed & 0x3fff) + 1, ((packed >> 14) & 0x3fff) + 1)
 			}
 			b"VP8X" => (le24(24)? + 1, le24(27)? + 1),
-			_ => return None
+			_ => return None,
 		};
 		return Some(("image/webp", width, height));
 	}
@@ -201,7 +201,7 @@ fn demuxer(media_type: &str) -> &'static str {
 		"image/png" => "png_pipe",
 		"image/gif" => "gif",
 		"image/webp" => "webp_pipe",
-		_ => "jpeg_pipe"
+		_ => "jpeg_pipe",
 	}
 }
 
@@ -274,7 +274,7 @@ fn duration(stderr: &str) -> Option<f64> {
 	let (hours, minutes, seconds) = (
 		parts.next()?.ok()?,
 		parts.next()?.ok()?,
-		parts.next()?.ok()?
+		parts.next()?.ok()?,
 	);
 	Some(hours * 3600.0 + minutes * 60.0 + seconds)
 }
@@ -311,7 +311,7 @@ async fn ffmpeg(
 	format: &str,
 	input: &Path,
 	before: &[OsString],
-	after: &[OsString]
+	after: &[OsString],
 ) -> Option<Output> {
 	let _slot = FFMPEG_SLOTS.acquire().await.ok()?;
 	let mut command = Command::new("ffmpeg");
@@ -324,7 +324,7 @@ async fn ffmpeg(
 			"-max_pixels",
 			MAX_PIXELS,
 			"-f",
-			format
+			format,
 		])
 		.args(before)
 		.arg("-i")
@@ -358,7 +358,7 @@ async fn ffmpeg(
 		child.wait().await.map(|status| Output {
 			status,
 			stdout: Vec::new(),
-			stderr
+			stderr,
 		})
 	};
 	match timeout(FFMPEG_LIMIT, run).await {
@@ -385,7 +385,7 @@ async fn render_frame(
 	format: &str,
 	input: &Path,
 	at: Option<f64>,
-	edge: u32
+	edge: u32,
 ) -> Option<Image> {
 	let output = dir.join("frame.jpg");
 	let before: Vec<OsString> = at
@@ -412,7 +412,7 @@ async fn render_frame(
 		media_type,
 		bytes,
 		width,
-		height
+		height,
 	})
 }
 
@@ -473,14 +473,14 @@ async fn load(
 	backend: &Backend,
 	http: &Client,
 	turn_id: Uuid,
-	file: &Wanted
+	file: &Wanted,
 ) -> Result<Vec<Image>, CallFailure> {
 	let found = backend
 		.call(TOOL, json!({ "id": file.id, "turn_id": turn_id }))
 		.await?;
 	let cap = match file.kind {
 		Kind::Image => IMAGE_DOWNLOAD,
-		Kind::Video => VIDEO_DOWNLOAD
+		Kind::Video => VIDEO_DOWNLOAD,
 	};
 	let bytes = match download(http, &render::text(&found, "url"), cap).await {
 		Ok(bytes) => bytes,
@@ -491,7 +491,7 @@ async fn load(
 	};
 	Ok(match file.kind {
 		Kind::Image => fit_image(bytes).await.into_iter().collect(),
-		Kind::Video => video_frames(&bytes).await
+		Kind::Video => video_frames(&bytes).await,
 	})
 }
 
@@ -503,7 +503,7 @@ fn blocks(file: &Wanted, images: &[Image]) -> Vec<Value> {
 			"Frames from the player's video {name}, each after its time in the clip \
 			 (file {}",
 			file.id
-		)
+		),
 	};
 	if !file.message.is_empty() {
 		let _ = write!(label, ", sent with message {}", file.message);
@@ -540,7 +540,7 @@ fn within(loaded: Vec<(Wanted, Vec<Image>)>, allowance: u64) -> Loaded {
 			.iter()
 			.flat_map(|(file, images)| blocks(file, images))
 			.collect(),
-		ids: kept.into_iter().map(|(file, _)| file.id).collect()
+		ids: kept.into_iter().map(|(file, _)| file.id).collect(),
 	}
 }
 
@@ -553,7 +553,7 @@ pub async fn read(
 	turn_id: Uuid,
 	wanted: Vec<Wanted>,
 	allowance: u64,
-	stops: fn(&ToolError) -> bool
+	stops: fn(&ToolError) -> bool,
 ) -> Result<Loaded, ToolError> {
 	if wanted.is_empty() || allowance == 0 || !backend.has_tool(TOOL).await {
 		return Ok(Loaded::default());
@@ -578,7 +578,7 @@ mod tests {
 	use std::{
 		collections::HashSet,
 		io::Write,
-		sync::{Arc, Mutex}
+		sync::{Arc, Mutex},
 	};
 
 	use flate2::{Compression, write::ZlibEncoder};
@@ -587,22 +587,8 @@ mod tests {
 	use uuid::Uuid;
 
 	use super::{
-		Image,
-		Kind,
-		MAX_FRAMES,
-		MAX_IMAGES,
-		TOOL,
-		Wanted,
-		base64,
-		duration,
-		fit_image,
-		frame_times,
-		image_block,
-		image_info,
-		read,
-		stamp,
-		wanted,
-		within
+		Image, Kind, MAX_FRAMES, MAX_IMAGES, TOOL, Wanted, base64, duration, fit_image,
+		frame_times, image_block, image_info, read, stamp, wanted, within,
 	};
 	use crate::backend::{Backend, CallFailure, Stub, ToolError};
 
@@ -673,10 +659,10 @@ mod tests {
 			.map(|id| json!({ "id": id, "kind": "image", "content_type": "image/png", "file_name": "a.png" }))
 			.collect();
 		files.push(
-			json!({ "id": "v1", "content_type": "video/mp4", "file_name": "a.mp4" })
+			json!({ "id": "v1", "content_type": "video/mp4", "file_name": "a.mp4" }),
 		);
 		files.push(
-			json!({ "id": "v2", "content_type": "video/mp4", "file_name": "b.mp4" })
+			json!({ "id": "v2", "content_type": "video/mp4", "file_name": "b.mp4" }),
 		);
 		files.push(json!({ "id": "log", "kind": "log", "content_type": "text/plain" }));
 		files.push(json!({ "id": "gone", "content_type": "image/png", "gone": true }));
@@ -731,18 +717,18 @@ mod tests {
 			id: id.to_owned(),
 			kind: Kind::Image,
 			name: "a.png".to_owned(),
-			message: "m1".to_owned()
+			message: "m1".to_owned(),
 		};
 		let image = || Image {
 			label: String::new(),
 			media_type: "image/png",
 			bytes: png(1400, 1400),
 			width: 1400,
-			height: 1400
+			height: 1400,
 		};
 		let loaded = within(
 			vec![(file("old"), vec![image()]), (file("new"), vec![image()])],
-			3_000
+			3_000,
 		);
 		assert_eq!(loaded.ids, ["new"]);
 		assert_eq!(loaded.blocks.len(), 2);
@@ -787,11 +773,10 @@ mod tests {
 			return;
 		}
 		let image = fit_image(real_png(64, 48)).await.unwrap();
-		assert_eq!((image.media_type, image.width, image.height), (
-			"image/jpeg",
-			64,
-			48
-		));
+		assert_eq!(
+			(image.media_type, image.width, image.height),
+			("image/jpeg", 64, 48)
+		);
 		assert!(fit_image(png(64, 48)).await.is_none(), "a corrupt image");
 	}
 
@@ -805,11 +790,13 @@ mod tests {
 
 	struct NoMedia {
 		tools: HashSet<String>,
-		calls: Mutex<Vec<String>>
+		calls: Mutex<Vec<String>>,
 	}
 
 	impl Stub for NoMedia {
-		fn tools(&self) -> &HashSet<String> { &self.tools }
+		fn tools(&self) -> &HashSet<String> {
+			&self.tools
+		}
 
 		fn call(&self, name: &str, _: Value) -> Result<Value, CallFailure> {
 			self.calls.lock().unwrap().push(name.to_owned());
@@ -817,7 +804,7 @@ mod tests {
 				status: 404,
 				code: "not_found".to_owned(),
 				retry_after: None,
-				text: String::new()
+				text: String::new(),
 			}))
 		}
 	}
@@ -829,7 +816,7 @@ mod tests {
 		for tools in [HashSet::new(), HashSet::from([TOOL.to_owned()])] {
 			let stub = Arc::new(NoMedia {
 				tools,
-				calls: Mutex::new(Vec::new())
+				calls: Mutex::new(Vec::new()),
 			});
 			let backend = Backend::stubbed(Client::new(), stub.clone());
 			let loaded = read(
@@ -838,7 +825,7 @@ mod tests {
 				Uuid::nil(),
 				wanted.clone(),
 				20_000,
-				|_| false
+				|_| false,
 			)
 			.await
 			.unwrap();

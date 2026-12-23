@@ -1,14 +1,14 @@
 use std::{
 	collections::{HashMap, HashSet},
 	sync::{Arc, Mutex, RwLock},
-	time::Duration
+	time::Duration,
 };
 
 use reqwest::Client;
 use serde_json::{Value, json};
 use tokio::{
 	sync::watch,
-	time::{Instant, sleep}
+	time::{Instant, sleep},
 };
 use uuid::Uuid;
 
@@ -22,7 +22,7 @@ use crate::{
 	render::RawSlice,
 	repos::Repos,
 	sentry::Sentry,
-	tools
+	tools,
 };
 
 pub const PROMPT_VERSION: &str = "agent-v7-2026-12-22";
@@ -31,7 +31,7 @@ const SYSTEM: &str = include_str!("prompts/system.txt");
 const PREVIOUS_SYSTEM: &str = include_str!("prompts/system-previous.txt");
 const PROMPTS: [(&str, &str); 2] = [
 	(PROMPT_VERSION, SYSTEM),
-	(PREVIOUS_PROMPT_VERSION, PREVIOUS_SYSTEM)
+	(PREVIOUS_PROMPT_VERSION, PREVIOUS_SYSTEM),
 ];
 const PERSONA: &str = include_str!("prompts/persona.txt");
 const DEFAULT_STYLE: &str = include_str!("prompts/style.txt");
@@ -110,7 +110,7 @@ fn catalog(projects: Option<&Value>) -> Vec<String> {
 fn index(
 	articles: Option<&Value>,
 	macros: Option<&Value>,
-	projects: Option<&Value>
+	projects: Option<&Value>,
 ) -> String {
 	let rows = |value: Option<&Value>, name: &str, keep_stale: bool| -> Vec<String> {
 		let mut rows: Vec<String> = value
@@ -157,8 +157,7 @@ fn index(
 }
 
 pub fn prompt_version(requested: Option<&str>) -> Result<&'static str, &str> {
-	let Some(requested) = requested.map(str::trim).filter(|text| !text.is_empty())
-	else {
+	let Some(requested) = requested.map(str::trim).filter(|text| !text.is_empty()) else {
 		return Ok(PROMPT_VERSION);
 	};
 	PROMPTS
@@ -186,7 +185,7 @@ fn duration_words(secs: u64) -> String {
 		_ if secs.is_multiple_of(86_400) => (secs / 86_400, "day"),
 		_ if secs.is_multiple_of(3_600) => (secs / 3_600, "hour"),
 		_ if secs.is_multiple_of(60) => (secs / 60, "minute"),
-		_ => (secs, "second")
+		_ => (secs, "second"),
 	};
 	if count == 1 {
 		format!("1 {unit}")
@@ -208,7 +207,7 @@ pub struct Agent {
 	pub sentry: Sentry,
 	pub mods: Mods,
 	library: RwLock<String>,
-	tools: Value
+	tools: Value,
 }
 
 impl Agent {
@@ -217,18 +216,18 @@ impl Agent {
 		backend: Backend,
 		anthropic: Anthropic,
 		http: Client,
-		run_id: Uuid
+		run_id: Uuid,
 	) -> Self {
 		let repos = Repos::new(config.repos_dir.clone(), http.clone());
 		let sentry = Sentry::new(
 			http.clone(),
 			config.sentry.take(),
-			config.backend_url.clone()
+			config.backend_url.clone(),
 		);
 		let mods = Mods::new(
 			http.clone(),
 			config.mods_dir.clone(),
-			config.decompiler.clone()
+			config.decompiler.clone(),
 		);
 		Self {
 			config,
@@ -243,14 +242,14 @@ impl Agent {
 			sentry,
 			mods,
 			library: RwLock::default(),
-			tools: tools::definitions()
+			tools: tools::definitions(),
 		}
 	}
 
 	pub async fn tools(&self) -> Value {
 		match self.backend.offered().await {
 			Some(offered) => tools::offered(&self.tools, &offered),
-			None => self.tools.clone()
+			None => self.tools.clone(),
 		}
 	}
 
@@ -269,11 +268,12 @@ impl Agent {
 		prompt_version: &str,
 		persona: Option<&str>,
 		link_approval_timeout_secs: Option<u64>,
-		query: &str
+		query: &str,
 	) -> Value {
 		let timeout = link_approval_timeout_secs
 			.map_or_else(|| self.config.link_approval_timeout.clone(), duration_words);
-		let system = system_text(prompt_version).replace("{{link_approval_timeout}}", &timeout);
+		let system =
+			system_text(prompt_version).replace("{{link_approval_timeout}}", &timeout);
 		let name = persona_name(persona);
 		let own = self.config.personas.get(name);
 		if own.is_none() && !self.config.personas.is_empty() {
@@ -318,7 +318,7 @@ impl Agent {
 		turn_id: Option<Uuid>,
 		model: Model,
 		usage: &Usage,
-		key_ref: &str
+		key_ref: &str,
 	) {
 		let body = json!({
 			"run_id": self.run_id,

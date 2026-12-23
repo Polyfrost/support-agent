@@ -1,10 +1,8 @@
 use std::{
 	collections::{HashMap, HashSet},
-	env,
-	fmt,
-	fs,
+	env, fmt, fs,
 	path::PathBuf,
-	time::Duration
+	time::Duration,
 };
 
 use thiserror::Error;
@@ -12,7 +10,7 @@ use uuid::Uuid;
 
 use crate::{
 	persona::{self, Persona},
-	sentry::SentryConfig
+	sentry::SentryConfig,
 };
 
 #[derive(Debug, Error)]
@@ -20,16 +18,20 @@ pub enum ConfigError {
 	#[error("{0} is not set")]
 	Missing(&'static str),
 	#[error("{0} is not valid: {1}")]
-	Invalid(&'static str, String)
+	Invalid(&'static str, String),
 }
 
 #[derive(Clone)]
 pub struct Secret(String);
 
 impl Secret {
-	pub fn new(value: String) -> Self { Self(value) }
+	pub fn new(value: String) -> Self {
+		Self(value)
+	}
 
-	pub fn expose(&self) -> &str { &self.0 }
+	pub fn expose(&self) -> &str {
+		&self.0
+	}
 }
 
 impl fmt::Debug for Secret {
@@ -56,7 +58,7 @@ pub struct Config {
 	pub repos_dir: PathBuf,
 	pub mods_dir: PathBuf,
 	pub decompiler: Option<PathBuf>,
-	pub sentry: Option<SentryConfig>
+	pub sentry: Option<SentryConfig>,
 }
 
 const EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
@@ -64,7 +66,7 @@ const EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
 fn required(name: &'static str) -> Result<String, ConfigError> {
 	match env::var(name) {
 		Ok(value) if !value.trim().is_empty() => Ok(value.trim().to_owned()),
-		_ => Err(ConfigError::Missing(name))
+		_ => Err(ConfigError::Missing(name)),
 	}
 }
 
@@ -86,7 +88,7 @@ fn tickets() -> Result<Option<HashSet<Uuid>>, ConfigError> {
 			Uuid::parse_str(id).map_err(|_| {
 				ConfigError::Invalid(
 					"SUPPORT_AGENT_TICKETS",
-					format!("{id} isn't a ticket id")
+					format!("{id} isn't a ticket id"),
 				)
 			})
 		})
@@ -99,7 +101,7 @@ pub fn number(name: &'static str, default: u64) -> Result<u64, ConfigError> {
 		Some(value) => value.parse().map_err(|_| {
 			ConfigError::Invalid(name, "expected a whole number".to_owned())
 		}),
-		None => Ok(default)
+		None => Ok(default),
 	}
 }
 
@@ -111,7 +113,7 @@ pub fn opus_effort() -> Result<String, ConfigError> {
 	} else {
 		Err(ConfigError::Invalid(
 			"SUPPORT_AGENT_OPUS_EFFORT",
-			format!("expected one of {}", EFFORTS.join(", "))
+			format!("expected one of {}", EFFORTS.join(", ")),
 		))
 	}
 }
@@ -126,7 +128,7 @@ fn parse_keys(raw: &str) -> Result<HashMap<String, Secret>, ConfigError> {
 		let Some((key_ref, key)) = pair.split_once('=') else {
 			return Err(ConfigError::Invalid(
 				"SUPPORT_AGENT_KEYS",
-				"expected key_ref=key pairs separated by commas".to_owned()
+				"expected key_ref=key pairs separated by commas".to_owned(),
 			));
 		};
 		let key_ref = key_ref.trim();
@@ -134,7 +136,7 @@ fn parse_keys(raw: &str) -> Result<HashMap<String, Secret>, ConfigError> {
 		if key_ref.is_empty() || key.is_empty() {
 			return Err(ConfigError::Invalid(
 				"SUPPORT_AGENT_KEYS",
-				"a key_ref or key is empty".to_owned()
+				"a key_ref or key is empty".to_owned(),
 			));
 		}
 		if keys
@@ -143,7 +145,7 @@ fn parse_keys(raw: &str) -> Result<HashMap<String, Secret>, ConfigError> {
 		{
 			return Err(ConfigError::Invalid(
 				"SUPPORT_AGENT_KEYS",
-				format!("key_ref {key_ref} appears twice")
+				format!("key_ref {key_ref} appears twice"),
 			));
 		}
 	}
@@ -189,7 +191,7 @@ fn sentry() -> Result<Option<SentryConfig>, ConfigError> {
 	{
 		return Err(ConfigError::Invalid(
 			"SUPPORT_AGENT_SENTRY_ORG",
-			"expected an organization slug".to_owned()
+			"expected an organization slug".to_owned(),
 		));
 	}
 	let url = optional("SUPPORT_AGENT_SENTRY_URL")
@@ -201,7 +203,7 @@ fn sentry() -> Result<Option<SentryConfig>, ConfigError> {
 	Ok(Some(SentryConfig {
 		url,
 		org,
-		token: Secret::new(token)
+		token: Secret::new(token),
 	}))
 }
 
@@ -226,7 +228,7 @@ impl Config {
 			Some(_) => {
 				return Err(ConfigError::Invalid(
 					"SUPPORT_AGENT_KEEPALIVE",
-					"expected on or off".to_owned()
+					"expected on or off".to_owned(),
 				));
 			}
 		};
@@ -242,24 +244,24 @@ impl Config {
 			opus_effort,
 			keepalive,
 			work_poll: Duration::from_secs(
-				number("SUPPORT_AGENT_WORK_POLL_SECS", 300)?.max(30)
+				number("SUPPORT_AGENT_WORK_POLL_SECS", 300)?.max(30),
 			),
 			down_poll: Duration::from_secs(
-				number("SUPPORT_AGENT_DOWN_POLL_SECS", 20)?.max(5)
+				number("SUPPORT_AGENT_DOWN_POLL_SECS", 20)?.max(5),
 			),
 			shutdown_grace: Duration::from_secs(number(
 				"SUPPORT_AGENT_SHUTDOWN_GRACE_SECS",
-				60
+				60,
 			)?),
 			tickets: tickets()?,
 			repos_dir: PathBuf::from(
-				optional("SUPPORT_AGENT_REPOS_DIR").unwrap_or_else(|| "repos".to_owned())
+				optional("SUPPORT_AGENT_REPOS_DIR").unwrap_or_else(|| "repos".to_owned()),
 			),
 			mods_dir: PathBuf::from(
-				optional("SUPPORT_AGENT_MODS_DIR").unwrap_or_else(|| "mods".to_owned())
+				optional("SUPPORT_AGENT_MODS_DIR").unwrap_or_else(|| "mods".to_owned()),
 			),
 			decompiler: optional("SUPPORT_AGENT_DECOMPILER").map(PathBuf::from),
-			sentry: sentry()?
+			sentry: sentry()?,
 		})
 	}
 }
@@ -271,7 +273,8 @@ mod tests {
 	#[test]
 	fn bad_personas_file_falls_back_to_defaults() {
 		assert!(personas_from(Some("/nonexistent/personas.json")).is_empty());
-		let path = std::env::temp_dir().join(format!("personas-{}.json", std::process::id()));
+		let path =
+			std::env::temp_dir().join(format!("personas-{}.json", std::process::id()));
 		std::fs::write(&path, "{not json").unwrap();
 		assert!(personas_from(path.to_str()).is_empty());
 		std::fs::remove_file(path).unwrap();

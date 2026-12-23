@@ -11,7 +11,7 @@ use std::{
 	process::ExitCode,
 	str::FromStr,
 	sync::Arc,
-	time::Duration
+	time::Duration,
 };
 
 use chrono::{DateTime, Utc};
@@ -25,14 +25,14 @@ use self::{
 	dataset::Case,
 	fake::Scripted,
 	guard::Guardrails,
-	score::{Summary, TicketResult, Verdict}
+	score::{Summary, TicketResult, Verdict},
 };
 use crate::{
 	agent::{self, Agent, PROMPT_VERSION},
 	anthropic::{Anthropic, Model},
 	backend::{Backend, RUN_HEADER, TOKEN_HEADER},
 	config::{self, Config, Secret},
-	turn::{self, Disposition}
+	turn::{self, Disposition},
 };
 
 const KEY_REF: &str = "eval";
@@ -88,7 +88,7 @@ struct Results {
 	summary: Summary,
 	#[serde(default)]
 	grading_sample: Vec<String>,
-	tickets: Vec<TicketResult>
+	tickets: Vec<TicketResult>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -97,7 +97,7 @@ struct Grade {
 	#[serde(default)]
 	grade: Option<String>,
 	#[serde(default)]
-	issue_actionable: Option<bool>
+	issue_actionable: Option<bool>,
 }
 
 #[derive(Debug)]
@@ -121,7 +121,7 @@ struct Options {
 	out: Option<PathBuf>,
 	record: Option<String>,
 	ran_by: Option<String>,
-	results_url: Option<String>
+	results_url: Option<String>,
 }
 
 fn parse_number<T: FromStr>(flag: &str, value: &str) -> Result<T, String> {
@@ -151,7 +151,7 @@ fn parse(args: &[String]) -> Result<Options, String> {
 		out: None,
 		record: None,
 		ran_by: None,
-		results_url: None
+		results_url: None,
 	};
 	let mut rest = args.iter();
 	while let Some(flag) = rest.next() {
@@ -171,12 +171,12 @@ fn parse(args: &[String]) -> Result<Options, String> {
 				options.live = match value.as_str() {
 					"fake" => false,
 					"live" => true,
-					_ => return Err("--model is fake or live".to_owned())
+					_ => return Err("--model is fake or live".to_owned()),
 				};
 			}
 			"--main-model" => {
 				options.main_model = Some(Model::from_name(&value).ok_or(
-					"--main-model is haiku, sonnet, opus or one of their model ids"
+					"--main-model is haiku, sonnet, opus or one of their model ids",
 				)?);
 			}
 			"--prompt-version" => {
@@ -192,8 +192,9 @@ fn parse(args: &[String]) -> Result<Options, String> {
 				options.prompt_version =
 					Some(agent::prompt_version(Some(&value)).map_err(|_| held())?);
 			}
-			"--concurrency" =>
-				options.concurrency = parse_number::<usize>(flag, &value)?.max(1),
+			"--concurrency" => {
+				options.concurrency = parse_number::<usize>(flag, &value)?.max(1)
+			}
 			"--library" => options.library = Some(value.into()),
 			"--regression-set" => options.regression_set = Some(value),
 			"--guardrails" => options.guardrails = Some(value.into()),
@@ -217,7 +218,7 @@ fn parse(args: &[String]) -> Result<Options, String> {
 			}
 			"--ran-by" => options.ran_by = Some(value),
 			"--results-url" => options.results_url = Some(value),
-			other => return Err(format!("unknown option {other}"))
+			other => return Err(format!("unknown option {other}")),
 		}
 	}
 	if options.dataset.is_some() == options.results.is_some() {
@@ -278,8 +279,10 @@ fn apply_grades(results: &mut Results, path: &Path) -> Result<usize, String> {
 }
 
 fn grading_sample(tickets: &[TicketResult], size: usize, seed: u64) -> Vec<String> {
-	let mut replied: Vec<&TicketResult> =
-		tickets.iter().filter(|ticket| score::replied(ticket)).collect();
+	let mut replied: Vec<&TicketResult> = tickets
+		.iter()
+		.filter(|ticket| score::replied(ticket))
+		.collect();
 	replied.sort_by_key(|ticket| dataset::hash(seed ^ GRADE_SEED, &ticket.id));
 	let mut ids: Vec<String> = replied
 		.iter()
@@ -309,13 +312,15 @@ fn eval_config() -> Result<Config, String> {
 		shutdown_grace: Duration::from_secs(0),
 		tickets: None,
 		repos_dir: PathBuf::from(
-			config::optional("SUPPORT_AGENT_REPOS_DIR").unwrap_or_else(|| "repos".to_owned())
+			config::optional("SUPPORT_AGENT_REPOS_DIR")
+				.unwrap_or_else(|| "repos".to_owned()),
 		),
 		mods_dir: PathBuf::from(
-			config::optional("SUPPORT_AGENT_MODS_DIR").unwrap_or_else(|| "mods".to_owned())
+			config::optional("SUPPORT_AGENT_MODS_DIR")
+				.unwrap_or_else(|| "mods".to_owned()),
 		),
 		decompiler: config::optional("SUPPORT_AGENT_DECOMPILER").map(PathBuf::from),
-		sentry: None
+		sentry: None,
 	})
 }
 
@@ -324,7 +329,7 @@ fn anthropic(http: &Client, live: bool) -> Result<Anthropic, String> {
 		return Ok(Anthropic::faked(
 			http.clone(),
 			KEY_REF,
-			Arc::new(Scripted::default())
+			Arc::new(Scripted::default()),
 		));
 	}
 	let key = config::optional("SUPPORT_AGENT_EVAL_KEY")
@@ -336,7 +341,7 @@ fn anthropic(http: &Client, live: bool) -> Result<Anthropic, String> {
 	Ok(Anthropic::new(
 		http.clone(),
 		base,
-		HashMap::from([(KEY_REF.to_owned(), Secret::new(key))])
+		HashMap::from([(KEY_REF.to_owned(), Secret::new(key))]),
 	))
 }
 
@@ -347,7 +352,7 @@ async fn export_text(http: &Client, run_id: Uuid) -> Result<String, String> {
 		.to_owned();
 	let token = Secret::new(
 		config::optional("SUPPORT_AGENT_TOKEN")
-			.ok_or("SUPPORT_AGENT_TOKEN is not set")?
+			.ok_or("SUPPORT_AGENT_TOKEN is not set")?,
 	);
 	let response = http
 		.get(format!("{url}{REGRESSION_EXPORT}"))
@@ -356,10 +361,7 @@ async fn export_text(http: &Client, run_id: Uuid) -> Result<String, String> {
 		.send()
 		.await
 		.map_err(|error| {
-			format!(
-				"couldn't pull the regression set: {}",
-				error.without_url()
-			)
+			format!("couldn't pull the regression set: {}", error.without_url())
 		})?;
 	let status = response.status();
 	if !status.is_success() {
@@ -373,7 +375,7 @@ async fn export_text(http: &Client, run_id: Uuid) -> Result<String, String> {
 async fn regression_cases(
 	http: &Client,
 	source: &str,
-	run_id: Uuid
+	run_id: Uuid,
 ) -> Result<Vec<Case>, String> {
 	let mut cases = if source == FROM_BACKEND {
 		dataset::parse(&export_text(http, run_id).await?, Path::new("."))
@@ -390,11 +392,14 @@ async fn regression_cases(
 async fn check_coverage(
 	http: &Client,
 	source: &str,
-	results: &Results
+	results: &Results,
 ) -> Result<(), String> {
 	let cases = regression_cases(http, source, Uuid::now_v7()).await?;
-	let covered: HashSet<&str> =
-		results.tickets.iter().map(|ticket| ticket.id.as_str()).collect();
+	let covered: HashSet<&str> = results
+		.tickets
+		.iter()
+		.map(|ticket| ticket.id.as_str())
+		.collect();
 	let missing: Vec<&str> = cases
 		.iter()
 		.map(|case| case.id.as_str())
@@ -414,7 +419,7 @@ async fn check_coverage(
 async fn replay(
 	options: &Options,
 	http: &Client,
-	path: &Path
+	path: &Path,
 ) -> Result<Results, String> {
 	let run_id = Uuid::now_v7();
 	let all = dataset::load(path)?;
@@ -441,11 +446,11 @@ async fn replay(
 	let dataset_tickets = scan_tickets + added;
 	let library = match &options.library {
 		Some(path) => stub::Library::load(path)?,
-		None => stub::Library::default()
+		None => stub::Library::default(),
 	};
 	let guard = match &options.guardrails {
 		Some(path) => Guardrails::load(path)?,
-		None => Guardrails::default()
+		None => Guardrails::default(),
 	};
 	let prompt_version = options.prompt_version.unwrap_or(PROMPT_VERSION);
 	let main_model = options.main_model.unwrap_or(Model::Sonnet);
@@ -455,7 +460,7 @@ async fn replay(
 		guard,
 		KEY_REF,
 		prompt_version,
-		main_model
+		main_model,
 	);
 	let stub = Arc::new(stub);
 	let backend = Backend::stubbed(http.clone(), stub.clone());
@@ -464,7 +469,7 @@ async fn replay(
 		backend,
 		anthropic(http, options.live)?,
 		http.clone(),
-		run_id
+		run_id,
 	));
 	agent.refresh_library().await;
 	let by_id: HashMap<&str, &Case> =
@@ -487,23 +492,26 @@ async fn replay(
 		let error = match disposition {
 			Disposition::Done | Disposition::Drop => None,
 			Disposition::Failed => Some("the turn failed".to_owned()),
-			Disposition::RetryAfter(_) => Some("the turn didn't start".to_owned())
+			Disposition::RetryAfter(_) => Some("the turn didn't start".to_owned()),
 		};
 		let checks = score::check(case, &record, error.as_deref());
-		finished.insert(id.clone(), TicketResult {
-			id,
-			category: case.category(),
-			root_cause: case.expected.root_cause.clone(),
-			week: case.week(),
-			needs_dev: case.expected.needs_dev(),
-			tier: score::tier(&record),
-			error,
-			record,
-			checks,
-			grade: None,
-			issue_actionable: None,
-			regression: case.is_regression()
-		});
+		finished.insert(
+			id.clone(),
+			TicketResult {
+				id,
+				category: case.category(),
+				root_cause: case.expected.root_cause.clone(),
+				week: case.week(),
+				needs_dev: case.expected.needs_dev(),
+				tier: score::tier(&record),
+				error,
+				record,
+				checks,
+				grade: None,
+				issue_actionable: None,
+				regression: case.is_regression(),
+			},
+		);
 		done += 1;
 		if done % 100 == 0 || done == total {
 			eprintln!("{done} of {total} replayed");
@@ -536,7 +544,7 @@ async fn replay(
 		seed: options.seed,
 		summary: Summary::default(),
 		grading_sample: Vec::new(),
-		tickets
+		tickets,
 	})
 }
 
@@ -614,7 +622,7 @@ fn record_body(
 	kind: &str,
 	options: &Options,
 	baseline: Option<&Results>,
-	verdict: Option<&Verdict>
+	verdict: Option<&Verdict>,
 ) -> Value {
 	let summary = &results.summary;
 	let graded = summary.graded > 0;
@@ -685,7 +693,7 @@ async fn record(http: &Client, body: Value) -> Result<(), String> {
 		.to_owned();
 	let token = Secret::new(
 		config::optional("SUPPORT_AGENT_TOKEN")
-			.ok_or("SUPPORT_AGENT_TOKEN is not set")?
+			.ok_or("SUPPORT_AGENT_TOKEN is not set")?,
 	);
 	let backend = Backend::new(http.clone(), &url, &token, Uuid::now_v7())?;
 	let sent = backend
@@ -707,10 +715,10 @@ async fn execute(options: Options) -> Result<bool, String> {
 	let (mut results, default_out) = match (&options.dataset, &options.results) {
 		(Some(path), _) => (
 			replay(&options, &http, path).await?,
-			PathBuf::from("eval-results.json")
+			PathBuf::from("eval-results.json"),
 		),
 		(None, Some(path)) => (read_json::<Results>(path)?, path.clone()),
-		(None, None) => return Err("give either --dataset or --results".to_owned())
+		(None, None) => return Err("give either --dataset or --results".to_owned()),
 	};
 	if options.record.is_some() && results.model_client != "live" {
 		return Err("runs with the fake model client aren't recorded".to_owned());
@@ -732,14 +740,14 @@ async fn execute(options: Options) -> Result<bool, String> {
 	print_summary(&results);
 	let baseline = match &options.baseline {
 		Some(path) => Some(read_json::<Results>(path)?),
-		None => None
+		None => None,
 	};
 	let verdict = baseline.as_ref().map(|baseline| {
 		score::compare(
 			&results.tickets,
 			&baseline.tickets,
 			options.tolerance,
-			options.min_cell
+			options.min_cell,
 		)
 	});
 	if let (Some(baseline), Some(verdict)) = (&baseline, &verdict) {
@@ -764,7 +772,7 @@ async fn execute(options: Options) -> Result<bool, String> {
 			kind,
 			&options,
 			baseline.as_ref(),
-			verdict.as_ref()
+			verdict.as_ref(),
 		);
 		record(&http, body).await?;
 		eprintln!("Recorded the run as {kind}");

@@ -4,7 +4,7 @@ use std::{
 	hash::Hash,
 	io::Read,
 	iter,
-	time::Duration
+	time::Duration,
 };
 
 use flate2::read::GzDecoder;
@@ -30,7 +30,7 @@ const ENGINE_PREFIXES: [&str; 6] = [
 	"java.",
 	"jdk.",
 	"sun.",
-	"it.unimi"
+	"it.unimi",
 ];
 const HOOK_KINDS: [&str; 6] = [
 	"wrapMethod",
@@ -38,7 +38,7 @@ const HOOK_KINDS: [&str; 6] = [
 	"wrapWithCondition",
 	"handler",
 	"redirect",
-	"localvar"
+	"localvar",
 ];
 const FAST_PATH: [&str; 11] = [
 	"defer",
@@ -51,7 +51,7 @@ const FAST_PATH: [&str; 11] = [
 	"optimi",
 	"once",
 	"ifchanged",
-	"same"
+	"same",
 ];
 const CHEAP_GL_CALLS: [&str; 7] = [
 	"glBindFramebuffer",
@@ -60,7 +60,7 @@ const CHEAP_GL_CALLS: [&str; 7] = [
 	"glViewport",
 	"glColorMask",
 	"glFenceSync",
-	"glDeleteSync"
+	"glDeleteSync",
 ];
 const SMALL_PRIMITIVES: [&str; 9] = [
 	"sky",
@@ -71,7 +71,7 @@ const SMALL_PRIMITIVES: [&str; 9] = [
 	"blit",
 	"quad",
 	"fullscreen",
-	"clear"
+	"clear",
 ];
 const CLIENT_THREADS: [&str; 2] = ["Render thread", "Client thread"];
 const PASS_ANCHORS: [&str; 10] = [
@@ -84,7 +84,7 @@ const PASS_ANCHORS: [&str; 10] = [
 	"Gui.extractRenderState",
 	"GuiRenderer.render",
 	"GpuSurface.present",
-	"Minecraft.tick"
+	"Minecraft.tick",
 ];
 const WORLD_FRAMES: [&str; 2] = ["GameRenderer.renderLevel", "LevelRenderer.render"];
 const LOBBY_FRAMES: [&str; 5] = [
@@ -92,7 +92,7 @@ const LOBBY_FRAMES: [&str; 5] = [
 	"LobbyScene",
 	"LobbyProps",
 	"PolyPlusLobbyScreen",
-	"TitleScreen"
+	"TitleScreen",
 ];
 const ROWS: usize = 12;
 const MOD_LIST: usize = 250;
@@ -101,7 +101,7 @@ const MOD_LIST: usize = 250;
 enum Wire<'a> {
 	Int(u64),
 	Fixed(u64),
-	Bytes(&'a [u8])
+	Bytes(&'a [u8]),
 }
 
 #[derive(Default)]
@@ -142,16 +142,16 @@ impl<'a> Msg<'a> {
 			let wire = match tag & 7 {
 				0 => Wire::Int(varint(data, &mut at)?),
 				1 => Wire::Fixed(u64::from_le_bytes(
-					take(data, &mut at, 8)?.try_into().map_err(|_| BAD)?
+					take(data, &mut at, 8)?.try_into().map_err(|_| BAD)?,
 				)),
 				2 => {
 					let len = usize::try_from(varint(data, &mut at)?).map_err(|_| BAD)?;
 					Wire::Bytes(take(data, &mut at, len)?)
 				}
 				5 => Wire::Fixed(u64::from(u32::from_le_bytes(
-					take(data, &mut at, 4)?.try_into().map_err(|_| BAD)?
+					take(data, &mut at, 4)?.try_into().map_err(|_| BAD)?,
 				))),
-				_ => return Err(BAD.to_owned())
+				_ => return Err(BAD.to_owned()),
 			};
 			fields.push((tag >> 3, wire));
 		}
@@ -168,21 +168,21 @@ impl<'a> Msg<'a> {
 	fn bytes(&self, field: u64) -> impl Iterator<Item = &'a [u8]> + '_ {
 		self.all(field).filter_map(|wire| match wire {
 			Wire::Bytes(bytes) => Some(bytes),
-			_ => None
+			_ => None,
 		})
 	}
 
 	fn int(&self, field: u64) -> Option<u64> {
 		self.all(field).find_map(|wire| match wire {
 			Wire::Int(value) => Some(value),
-			_ => None
+			_ => None,
 		})
 	}
 
 	fn double(&self, field: u64) -> Option<f64> {
 		self.all(field).find_map(|wire| match wire {
 			Wire::Fixed(bits) => Some(f64::from_bits(bits)),
-			_ => None
+			_ => None,
 		})
 	}
 
@@ -208,7 +208,7 @@ impl<'a> Msg<'a> {
 						.as_chunks::<8>()
 						.0
 						.iter()
-						.map(|chunk| f64::from_le_bytes(*chunk))
+						.map(|chunk| f64::from_le_bytes(*chunk)),
 				),
 				Wire::Fixed(bits) => out.push(f64::from_bits(bits)),
 				Wire::Int(_) => {}
@@ -252,7 +252,7 @@ impl<'a> Msg<'a> {
 struct Sources {
 	class: HashMap<String, String>,
 	method: HashMap<String, String>,
-	line: HashMap<String, String>
+	line: HashMap<String, String>,
 }
 
 impl Sources {
@@ -306,7 +306,9 @@ fn contains_any(text: &str, needles: &[&str]) -> bool {
 		.any(|needle| text.contains(&needle.to_lowercase()))
 }
 
-fn last_segment(class: &str) -> &str { class.rsplit('.').next().unwrap_or(class) }
+fn last_segment(class: &str) -> &str {
+	class.rsplit('.').next().unwrap_or(class)
+}
 
 struct Thread {
 	wall: f64,
@@ -319,7 +321,7 @@ struct Thread {
 	source: Vec<String>,
 	class_source: Vec<Option<String>>,
 	hook: Vec<Option<(String, String)>>,
-	hook_nested: Vec<bool>
+	hook_nested: Vec<bool>,
 }
 
 struct Pass {
@@ -327,7 +329,7 @@ struct Pass {
 	ms: f64,
 	native: f64,
 	owners: HashMap<String, f64>,
-	hooks: HashMap<String, f64>
+	hooks: HashMap<String, f64>,
 }
 
 struct HookRow {
@@ -336,7 +338,7 @@ struct HookRow {
 	pct: f64,
 	through: f64,
 	own: f64,
-	flagged: bool
+	flagged: bool,
 }
 
 fn ranked(map: HashMap<String, f64>) -> Vec<(String, f64)> {
@@ -414,7 +416,7 @@ impl Thread {
 					&class[at],
 					&method[at],
 					node.text(7).as_deref(),
-					node.int(6).unwrap_or(0)
+					node.int(6).unwrap_or(0),
 				)
 			})
 			.collect();
@@ -434,13 +436,15 @@ impl Thread {
 			class,
 			method,
 			source,
-			hook_nested: Vec::new()
+			hook_nested: Vec::new(),
 		};
 		thread.hook_nested = thread.repeats(|at| thread.hook[at].as_ref());
 		Ok(thread)
 	}
 
-	fn len(&self) -> usize { self.total.len() }
+	fn len(&self) -> usize {
+		self.total.len()
+	}
 
 	fn pct(&self, ms: f64) -> f64 {
 		if self.wall > 0.0 {
@@ -530,7 +534,7 @@ impl Thread {
 		self.pct(
 			self.top_instances(matches)
 				.iter()
-				.fold(0.0, |sum, at| sum + self.total[*at])
+				.fold(0.0, |sum, at| sum + self.total[*at]),
 		)
 	}
 
@@ -546,7 +550,7 @@ impl Thread {
 			match self.hook_name(parent) {
 				Some(hook) if !skip_hooks => out.push(format!("[{hook}]")),
 				Some(_) => {}
-				None => out.push(self.short(parent))
+				None => out.push(self.short(parent)),
 			}
 		}
 		if out.is_empty() {
@@ -706,7 +710,7 @@ impl Thread {
 							ms: 0.0,
 							native: 0.0,
 							owners: HashMap::new(),
-							hooks: HashMap::new()
+							hooks: HashMap::new(),
 						});
 						passes.len() - 1
 					});
@@ -730,7 +734,7 @@ impl Thread {
 			Some(source) => source == owner,
 			None => format!(".{}", self.class[at])
 				.to_lowercase()
-				.contains(&format!(".{}.", owner.replace(['-', '_'], "")).to_lowercase())
+				.contains(&format!(".{}.", owner.replace(['-', '_'], "")).to_lowercase()),
 		}
 	}
 
@@ -802,7 +806,7 @@ impl Thread {
 				through,
 				own,
 				flagged: through >= 0.95
-					&& own < 0.2 && contains_any(&hook.1, &FAST_PATH)
+					&& own < 0.2 && contains_any(&hook.1, &FAST_PATH),
 			});
 		}
 		rows.sort_by(|a, b| b.flagged.cmp(&a.flagged).then(b.pct.total_cmp(&a.pct)));
@@ -851,7 +855,7 @@ fn gb(bytes: Option<u64>) -> String {
 	#[expect(clippy::cast_precision_loss, reason = "display only")]
 	bytes.filter(|bytes| *bytes > 0).map_or_else(
 		|| "?".to_owned(),
-		|bytes| format!("{:.1}", bytes as f64 / 1e9)
+		|bytes| format!("{:.1}", bytes as f64 / 1e9),
 	)
 }
 
@@ -912,7 +916,9 @@ fn jvm_flags(args: &str) -> String {
 		!text.is_empty() && text.chars().all(|c| c.is_ascii_alphanumeric() || c == '.')
 	};
 	let number = |text: &str| {
-		let digits = text.strip_suffix(['k', 'K', 'm', 'M', 'g', 'G']).unwrap_or(text);
+		let digits = text
+			.strip_suffix(['k', 'K', 'm', 'M', 'g', 'G'])
+			.unwrap_or(text);
 		digits.starts_with(|c: char| c.is_ascii_digit())
 			&& digits.chars().all(|c| c.is_ascii_digit() || c == '.')
 	};
@@ -931,7 +937,7 @@ fn jvm_flags(args: &str) -> String {
 			};
 			match option.split_once('=') {
 				Some((name, value)) => plain(name) && number(value),
-				None => plain(option.trim_start_matches(['+', '-']))
+				None => plain(option.trim_start_matches(['+', '-'])),
 			}
 		})
 		.collect::<Vec<_>>()
@@ -1044,7 +1050,7 @@ fn system_lines(out: &mut String, meta: &Msg) {
 	{
 		out.push_str(
 			"hint: mobile-class CPU, so the GPU is likely integrated: expect \
-			 fill-rate/overdraw sensitivity (inference)\n"
+			 fill-rate/overdraw sensitivity (inference)\n",
 		);
 	}
 	if let (Some(used), Some(total)) = (used, total.filter(|total| *total > 0)) {
@@ -1107,7 +1113,7 @@ fn client_sections(out: &mut String, thread: &Thread) {
 	}
 	if !passes.is_empty() {
 		out.push_str(
-			"render passes (cost by owner, GL natives charged to the caller):\n"
+			"render passes (cost by owner, GL natives charged to the caller):\n",
 		);
 		for pass in passes.into_iter().take(8) {
 			let owners: Vec<String> = ranked(pass.owners)
@@ -1145,7 +1151,7 @@ fn report(id: &str, data: &[u8]) -> Result<String, String> {
 	let sources = Sources {
 		class: top.strings(3),
 		method: top.strings(4),
-		line: top.strings(5)
+		line: top.strings(5),
 	};
 	let platform = meta.msg(7);
 	let stats = meta.msg(8);
@@ -1154,7 +1160,7 @@ fn report(id: &str, data: &[u8]) -> Result<String, String> {
 		1 => "client",
 		2 => "proxy",
 		3 => "application",
-		_ => "server"
+		_ => "server",
 	};
 	let _ = writeln!(
 		out,
@@ -1184,12 +1190,12 @@ fn report(id: &str, data: &[u8]) -> Result<String, String> {
 	match sampler {
 		0 => {}
 		1 => capture.push(
-			"ALLOCATION profile: every % below is bytes allocated, not time".to_owned()
+			"ALLOCATION profile: every % below is bytes allocated, not time".to_owned(),
 		),
 		_ => capture.push(
 			"LOCK profile: every % below is time waiting on locks, not CPU time"
-				.to_owned()
-		)
+				.to_owned(),
+		),
 	}
 	if let Some(tps) = stats.msg(4).double(1) {
 		capture.push(format!("tps {tps:.1}"));
@@ -1289,14 +1295,14 @@ fn report(id: &str, data: &[u8]) -> Result<String, String> {
 		&mut out,
 		"cost by mod (self time; gl-native = GL driver calls, jvm = Java runtime):",
 		&thread,
-		&thread.by_source()
+		&thread.by_source(),
 	);
 	rows(&mut out, "top self time:", &thread, &thread.top_self());
 	rows(
 		&mut out,
 		"top total time (inclusive, trunk frames over 90% left out):",
 		&thread,
-		&thread.top_total()
+		&thread.top_total(),
 	);
 	if not_cpu {
 		return Ok(out);
@@ -1336,7 +1342,7 @@ fn report(id: &str, data: &[u8]) -> Result<String, String> {
 	if !hooks.is_empty() {
 		out.push_str(
 			"\nmixin hooks over 1% (pass = share in the original method, own = in the \
-			 mod's code):\n"
+			 mod's code):\n",
 		);
 		for row in hooks.iter().take(10) {
 			let _ = writeln!(
@@ -1362,9 +1368,12 @@ fn profile_id(url: &str) -> Option<&str> {
 		.unwrap_or(url);
 	let rest = rest.split(['?', '#']).next()?.trim_end_matches('/');
 	let id = match rest.split_once('/') {
-		Some(("spark.lucko.me" | "spark-usercontent.lucko.me" | "bytebin.lucko.me", id)) => id,
+		Some((
+			"spark.lucko.me" | "spark-usercontent.lucko.me" | "bytebin.lucko.me",
+			id,
+		)) => id,
 		Some(_) => return None,
-		None => rest
+		None => rest,
 	};
 	(!id.is_empty() && id.len() <= 40 && id.chars().all(|c| c.is_ascii_alphanumeric()))
 		.then_some(id)
@@ -1385,7 +1394,7 @@ pub async fn read(http: &Client, url: &str) -> Result<String, String> {
 	if response.status() == StatusCode::NOT_FOUND {
 		return Err(
 			"That spark profile doesn't exist or has expired. Ask for a new one."
-				.to_owned()
+				.to_owned(),
 		);
 	}
 	if !response.status().is_success() {
@@ -1435,8 +1444,8 @@ fn decode(id: &str, data: Vec<u8>) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
 	use super::{
-		MAX_AUDITED_HOOKS, MAX_FIELDS, MAX_NODES, Msg, TOO_BIG, Thread, decode, integrated_gpu,
-		is_library, jvm_flags, profile_id
+		MAX_AUDITED_HOOKS, MAX_FIELDS, MAX_NODES, Msg, TOO_BIG, Thread, decode,
+		integrated_gpu, is_library, jvm_flags, profile_id,
 	};
 
 	#[test]
@@ -1504,7 +1513,13 @@ mod tests {
 			total: vec![1.0; count],
 			own: vec![0.0; count],
 			kids: (0..count)
-				.map(|at| if at + 1 < count { vec![at + 1] } else { Vec::new() })
+				.map(|at| {
+					if at + 1 < count {
+						vec![at + 1]
+					} else {
+						Vec::new()
+					}
+				})
 				.collect(),
 			parent: (0..count).map(|at| at.checked_sub(1)).collect(),
 			class: vec!["a.B".to_owned(); count],
@@ -1512,10 +1527,13 @@ mod tests {
 			source: vec!["mod".to_owned(); count],
 			class_source: vec![None; count],
 			hook: vec![None; count],
-			hook_nested: vec![false; count]
+			hook_nested: vec![false; count],
 		};
 		assert_eq!(thread.top_total(), Vec::new());
-		assert_eq!(thread.top_instances(|at| thread.method[at] == "run"), vec![0]);
+		assert_eq!(
+			thread.top_instances(|at| thread.method[at] == "run"),
+			vec![0]
+		);
 	}
 
 	#[test]
@@ -1526,7 +1544,13 @@ mod tests {
 			total: vec![1.0; count],
 			own: vec![0.0; count],
 			kids: (0..count)
-				.map(|at| if at + 1 < count { vec![at + 1] } else { Vec::new() })
+				.map(|at| {
+					if at + 1 < count {
+						vec![at + 1]
+					} else {
+						Vec::new()
+					}
+				})
 				.collect(),
 			parent: (0..count).map(|at| at.checked_sub(1)).collect(),
 			class: vec!["a.B".to_owned(); count],
@@ -1536,7 +1560,7 @@ mod tests {
 			hook: (0..count)
 				.map(|at| Some((format!("mod{at}"), "deferRender".to_owned())))
 				.collect(),
-			hook_nested: vec![false; count]
+			hook_nested: vec![false; count],
 		};
 		assert_eq!(thread.audit_hooks(1.0).len(), MAX_AUDITED_HOOKS);
 	}
@@ -1586,7 +1610,7 @@ mod tests {
 			"PASS-THROUGH polydium$skipPhaseWithoutGroups",
 			"suspicious GL call 1.42% GL31C.glDrawArraysInstanced <- \
 			 SkyRenderer.renderSkyDisc (small primitive)",
-			" 37.34%  pass 100%  own  47%  iris$renderLevel (GameRenderer)\n"
+			" 37.34%  pass 100%  own  47%  iris$renderLevel (GameRenderer)\n",
 		] {
 			assert!(out.contains(expected), "missing {expected:?} in:\n{out}");
 		}

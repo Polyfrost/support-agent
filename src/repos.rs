@@ -5,7 +5,7 @@ use std::{
 	path::{Path, PathBuf},
 	process::Stdio,
 	sync::{Arc, Mutex as StdMutex},
-	time::{Duration, SystemTime}
+	time::{Duration, SystemTime},
 };
 
 use reqwest::{Client, StatusCode, header};
@@ -15,7 +15,7 @@ use tokio::{
 	process::Command,
 	sync::{Mutex, OwnedMutexGuard, Semaphore, watch},
 	task,
-	time::{sleep, timeout}
+	time::{sleep, timeout},
 };
 use uuid::Uuid;
 
@@ -48,7 +48,7 @@ pub struct Repos {
 	http: Client,
 	locks: StdMutex<HashMap<String, Arc<Mutex<()>>>>,
 	clones: Arc<Semaphore>,
-	cloning: Arc<StdMutex<HashSet<PathBuf>>>
+	cloning: Arc<StdMutex<HashSet<PathBuf>>>,
 }
 
 fn valid_part(part: &str) -> bool {
@@ -93,7 +93,7 @@ pub fn clip(line: &str) -> String {
 
 struct Output {
 	text: String,
-	cut: bool
+	cut: bool,
 }
 
 fn git_command(cwd: &Path, args: &[&str]) -> Command {
@@ -116,14 +116,14 @@ struct Lines {
 	kept: Vec<String>,
 	last: u64,
 	more: bool,
-	cut: bool
+	cut: bool,
 }
 
 async fn git_lines(
 	cwd: &Path,
 	args: &[&str],
 	from: u64,
-	to: u64
+	to: u64,
 ) -> Result<Lines, String> {
 	let mut command = git_command(cwd, args);
 	command.stderr(Stdio::null());
@@ -138,7 +138,7 @@ async fn git_lines(
 			kept: Vec::new(),
 			last: 0,
 			more: false,
-			cut: false
+			cut: false,
 		};
 		let mut read = 0;
 		let mut line = Vec::new();
@@ -224,7 +224,7 @@ async fn git(cwd: &Path, args: &[&str], limit: Duration) -> Result<Output, Strin
 	}
 	Ok(Output {
 		text: String::from_utf8_lossy(&out).into_owned(),
-		cut
+		cut,
 	})
 }
 
@@ -250,7 +250,7 @@ struct Cached {
 	repo: String,
 	dir: PathBuf,
 	used: Option<Duration>,
-	bytes: u64
+	bytes: u64,
 }
 
 fn cached(root: &Path) -> Vec<Cached> {
@@ -272,7 +272,7 @@ fn cached(root: &Path) -> Vec<Cached> {
 				),
 				used: age(&git_dir.join(USED)),
 				bytes: dir_size(&dir),
-				dir
+				dir,
 			});
 		}
 	}
@@ -281,7 +281,7 @@ fn cached(root: &Path) -> Vec<Cached> {
 
 struct Cloning {
 	temp: PathBuf,
-	cloning: Arc<StdMutex<HashSet<PathBuf>>>
+	cloning: Arc<StdMutex<HashSet<PathBuf>>>,
 }
 
 impl Cloning {
@@ -331,7 +331,7 @@ async fn clone_repo(
 	root: &Path,
 	cloning: &Arc<StdMutex<HashSet<PathBuf>>>,
 	repo: &str,
-	dir: &Path
+	dir: &Path,
 ) -> Result<(), String> {
 	let parent = dir.parent().unwrap_or(root);
 	fs::create_dir_all(parent).map_err(|error| error.to_string())?;
@@ -350,9 +350,9 @@ async fn clone_repo(
 				"--no-tags",
 				"-q",
 				&url,
-				&temp_name
+				&temp_name,
 			],
-			CLONE_LIMIT
+			CLONE_LIMIT,
 		)
 		.await?;
 		fs::write(temp.join(".git").join(FETCHED), [])
@@ -381,14 +381,14 @@ impl Repos {
 			http,
 			locks: StdMutex::default(),
 			clones: Arc::new(Semaphore::new(MAX_CLONES)),
-			cloning: Arc::default()
+			cloning: Arc::default(),
 		}
 	}
 
 	fn lock(&self, repo: &str) -> Arc<Mutex<()>> {
 		self.locks.lock().map_or_else(
 			|_| Arc::default(),
-			|mut locks| locks.entry(repo.to_owned()).or_default().clone()
+			|mut locks| locks.entry(repo.to_owned()).or_default().clone(),
 		)
 	}
 
@@ -399,7 +399,7 @@ impl Repos {
 		git(
 			dir,
 			&["fetch", "--depth", "1", "--no-tags", "origin", "HEAD"],
-			limit
+			limit,
 		)
 		.await?;
 		git(dir, &["reset", "--hard", "-q", "FETCH_HEAD"], GIT_LIMIT).await?;
@@ -409,7 +409,7 @@ impl Repos {
 
 	async fn checkout(
 		&self,
-		repo: &str
+		repo: &str,
 	) -> Result<(PathBuf, OwnedMutexGuard<()>), String> {
 		let repo = normalize(repo)
 			.ok_or("repo must be owner/name, such as Polyfrost/OneConfig")?;
@@ -497,7 +497,7 @@ impl Repos {
 		&self,
 		repo: &str,
 		query: &str,
-		path: Option<&str>
+		path: Option<&str>,
 	) -> Result<String, String> {
 		let (dir, _held) = self.checkout(repo).await?;
 		let mut args = vec!["grep", "-n", "-I", "-i", "-F", "-e", query];
@@ -507,7 +507,7 @@ impl Repos {
 		let found = match git(&dir, &args, GIT_LIMIT).await {
 			Ok(found) => found,
 			Err(error) if error.is_empty() => return Ok("No matches.".to_owned()),
-			Err(error) => return Err(error)
+			Err(error) => return Err(error),
 		};
 		let lines: Vec<&str> = found.text.lines().collect();
 		let mut out: Vec<String> = lines
@@ -543,7 +543,7 @@ impl Repos {
 		if files.cut {
 			out.push_str(
 				"\n… the file list was cut, so files past it were not searched. Use \
-				 search with a path instead."
+				 search with a path instead.",
 			);
 		}
 		Ok(out)
@@ -554,7 +554,7 @@ impl Repos {
 		repo: &str,
 		path: &str,
 		from: Option<u64>,
-		to: Option<u64>
+		to: Option<u64>,
 	) -> Result<String, String> {
 		let (dir, _held) = self.checkout(repo).await?;
 		let from = from.unwrap_or(1).max(1);
@@ -565,7 +565,7 @@ impl Repos {
 			&dir,
 			&["show", &format!("HEAD:{}", path.trim_start_matches('/'))],
 			from,
-			to
+			to,
 		)
 		.await
 		.map_err(|_| format!("{path} isn't a file in {repo}"))?;

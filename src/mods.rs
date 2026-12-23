@@ -13,7 +13,7 @@ use std::{
 	io::Read,
 	path::{Path, PathBuf, absolute},
 	process::Stdio,
-	time::{Duration, SystemTime}
+	time::{Duration, SystemTime},
 };
 
 use reqwest::{Client, Response, StatusCode, header};
@@ -45,7 +45,7 @@ const METADATA: [&str; 5] = [
 	"quilt.mod.json",
 	"META-INF/neoforge.mods.toml",
 	"META-INF/mods.toml",
-	"mcmod.info"
+	"mcmod.info",
 ];
 
 pub async fn read_capped(mut response: Response, cap: usize) -> Result<Vec<u8>, String> {
@@ -73,13 +73,13 @@ pub struct Source<'a> {
 	pub project: &'a str,
 	pub mc_version: Option<&'a str>,
 	pub loader: Option<&'a str>,
-	pub version: Option<&'a str>
+	pub version: Option<&'a str>,
 }
 
 pub struct Mods {
 	http: Client,
 	root: PathBuf,
-	decompiler: Option<PathBuf>
+	decompiler: Option<PathBuf>,
 }
 
 fn allowed_url(url: &str) -> bool {
@@ -90,9 +90,10 @@ fn allowed_url(url: &str) -> bool {
 	let parts: Vec<&str> = path.split('/').collect();
 	match host {
 		"cdn.modrinth.com" => parts.first() == Some(&"data"),
-		"github.com" =>
-			parts.len() >= 6 && parts[2] == "releases" && parts[3] == "download",
-		_ => false
+		"github.com" => {
+			parts.len() >= 6 && parts[2] == "releases" && parts[3] == "download"
+		}
+		_ => false,
 	}
 }
 
@@ -148,7 +149,7 @@ fn class_path(class: &str) -> Option<String> {
 fn text_of(
 	archive: &mut ZipArchive<File>,
 	name: &str,
-	budget: &mut u64
+	budget: &mut u64,
 ) -> Option<String> {
 	let entry = archive.by_name(name).ok()?;
 	if entry.is_dir() || entry.size() > MAX_ENTRY || entry.size() > *budget {
@@ -213,7 +214,7 @@ fn inspect(jar: &Path) -> Result<String, String> {
 			.entry(
 				class
 					.rsplit_once('/')
-					.map_or("(default)", |(package, _)| package)
+					.map_or("(default)", |(package, _)| package),
 			)
 			.or_default() += 1;
 	}
@@ -242,7 +243,7 @@ fn inspect(jar: &Path) -> Result<String, String> {
 					"custom",
 					"description",
 					"jars",
-					"entrypoints"
+					"entrypoints",
 				];
 				first
 					.iter()
@@ -254,7 +255,7 @@ fn inspect(jar: &Path) -> Result<String, String> {
 					.collect::<Vec<_>>()
 					.join("\n")
 			}
-			None => text.clone()
+			None => text.clone(),
 		};
 		let lines: Vec<String> = shown
 			.lines()
@@ -296,7 +297,7 @@ fn inspect(jar: &Path) -> Result<String, String> {
 					"TweakClass",
 					"Automatic-Module-Name",
 					"Implementation-Version",
-					"FMLAT"
+					"FMLAT",
 				]
 				.iter()
 				.any(|key| line.starts_with(key))
@@ -472,7 +473,7 @@ fn class_files(jar: &Path, class: &str) -> Result<Vec<(String, Vec<u8>)>, String
 
 struct Reader<'a> {
 	data: &'a [u8],
-	at: usize
+	at: usize,
 }
 
 impl Reader<'_> {
@@ -500,7 +501,7 @@ fn access(flags: u16, method: bool) -> String {
 		(0x2, "private"),
 		(0x4, "protected"),
 		(0x8, "static"),
-		(0x10, "final")
+		(0x10, "final"),
 	] {
 		if flags & bit != 0 {
 			words.push(word);
@@ -535,7 +536,7 @@ fn signatures(class: &[u8]) -> Option<String> {
 				let len = reader.u16()?;
 				utf8.insert(
 					index,
-					String::from_utf8_lossy(reader.bytes(usize::from(len))?).into_owned()
+					String::from_utf8_lossy(reader.bytes(usize::from(len))?).into_owned(),
 				);
 			}
 			7 => {
@@ -554,7 +555,7 @@ fn signatures(class: &[u8]) -> Option<String> {
 				reader.bytes(8)?;
 				index += 1;
 			}
-			_ => return None
+			_ => return None,
 		}
 		index += 1;
 	}
@@ -603,7 +604,7 @@ impl Mods {
 		Self {
 			http,
 			root: absolute(root),
-			decompiler: decompiler.map(absolute)
+			decompiler: decompiler.map(absolute),
 		}
 	}
 
@@ -612,7 +613,7 @@ impl Mods {
 			return Err(
 				"mod must be a Modrinth slug or id, or a cdn.modrinth.com or GitHub \
 				 release link"
-					.to_owned()
+					.to_owned(),
 			);
 		}
 		let mut request = self
@@ -623,7 +624,7 @@ impl Mods {
 		if let Some(loader) = source.loader.filter(|loader| !loader.is_empty()) {
 			request = request.query(&[(
 				"loaders",
-				serde_json::json!([loader.to_lowercase()]).to_string()
+				serde_json::json!([loader.to_lowercase()]).to_string(),
 			)]);
 		}
 		if let Some(mc) = source.mc_version.filter(|mc| !mc.is_empty()) {
@@ -668,7 +669,7 @@ impl Mods {
 						near.next().filter(|_| near.next().is_none())
 					})
 			}
-			None => versions.first()
+			None => versions.first(),
 		};
 		let Some(picked) = picked else {
 			let known: Vec<String> = versions
@@ -719,7 +720,7 @@ impl Mods {
 		let (url, label) = if project.starts_with("http") {
 			(
 				project.to_owned(),
-				project.rsplit('/').next().unwrap_or(project).to_owned()
+				project.rsplit('/').next().unwrap_or(project).to_owned(),
 			)
 		} else {
 			self.modrinth(source).await?
@@ -727,7 +728,7 @@ impl Mods {
 		if !allowed_url(&url) {
 			return Err(
 				"Only cdn.modrinth.com files and GitHub release downloads can be read."
-					.to_owned()
+					.to_owned(),
 			);
 		}
 		let path = self.root.join(format!("{}.jar", cache_name(&url)));
@@ -806,7 +807,7 @@ impl Mods {
 		&self,
 		source: &Source<'_>,
 		path: &str,
-		from: Option<u64>
+		from: Option<u64>,
 	) -> Result<String, String> {
 		let (jar, label) = self.jar(source).await?;
 		let path = path.to_owned();
@@ -822,7 +823,7 @@ impl Mods {
 	pub async fn decompile(
 		&self,
 		source: &Source<'_>,
-		class: &str
+		class: &str,
 	) -> Result<String, String> {
 		let class = class_path(class)
 			.ok_or("class must be a class name such as com.example.mixin.FooMixin")?;
@@ -856,7 +857,7 @@ impl Mods {
 async fn run_decompiler(
 	decompiler: &Path,
 	dir: &Path,
-	files: &[(String, Vec<u8>)]
+	files: &[(String, Vec<u8>)],
 ) -> Result<String, String> {
 	let input = dir.join("in");
 	let output = dir.join("out");

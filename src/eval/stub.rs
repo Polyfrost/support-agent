@@ -2,7 +2,7 @@ use std::{
 	collections::{BTreeSet, HashMap, HashSet},
 	fs,
 	path::Path,
-	sync::{Mutex, MutexGuard, PoisonError}
+	sync::{Mutex, MutexGuard, PoisonError},
 };
 
 use chrono::TimeDelta;
@@ -14,7 +14,7 @@ use crate::{
 	anthropic::Model,
 	backend::{CallFailure, Stub, ToolError},
 	eval::{dataset::Case, guard::Guardrails},
-	tools::BACKEND_TOOLS
+	tools::BACKEND_TOOLS,
 };
 
 const NOT_OFFERED: [&str; 6] = [
@@ -23,7 +23,7 @@ const NOT_OFFERED: [&str; 6] = [
 	"support_agent_projects",
 	"support_agent_search_code",
 	"support_agent_read_code",
-	"support_agent_work"
+	"support_agent_work",
 ];
 const MAX_LINES: usize = 2_000;
 const TURN_TOKENS: u64 = 200_000;
@@ -36,7 +36,7 @@ pub struct Library {
 	articles: Vec<Value>,
 	macros: Vec<Value>,
 	incidents: Vec<Value>,
-	issues: Vec<Value>
+	issues: Vec<Value>,
 }
 
 impl Library {
@@ -58,7 +58,7 @@ pub struct Reply {
 	#[serde(default)]
 	pub guardrail: Option<String>,
 	#[serde(default)]
-	pub held_links: Vec<String>
+	pub held_links: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -66,7 +66,7 @@ pub struct Handoff {
 	pub reason: String,
 	#[serde(default)]
 	pub summary: String,
-	pub by: String
+	pub by: String,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -118,7 +118,7 @@ pub struct Record {
 	#[serde(default)]
 	pub model: Option<String>,
 	#[serde(default)]
-	pub main_model: Option<String>
+	pub main_model: Option<String>,
 }
 
 struct Live {
@@ -126,7 +126,7 @@ struct Live {
 	turns: HashMap<Uuid, Uuid>,
 	active: HashMap<Uuid, Uuid>,
 	handed: HashSet<Uuid>,
-	issue_number: u64
+	issue_number: u64,
 }
 
 pub struct ReplayStub {
@@ -139,7 +139,7 @@ pub struct ReplayStub {
 	prompt_version: &'static str,
 	main_model: Model,
 	tools: HashSet<String>,
-	live: Mutex<Live>
+	live: Mutex<Live>,
 }
 
 fn failure(status: u16, code: &str, message: &str) -> CallFailure {
@@ -148,7 +148,7 @@ fn failure(status: u16, code: &str, message: &str) -> CallFailure {
 		status,
 		code: code.to_owned(),
 		retry_after: None,
-		text: json!({ "status": status, "error": body }).to_string()
+		text: json!({ "status": status, "error": body }).to_string(),
 	})
 }
 
@@ -274,7 +274,7 @@ fn ticket_json(
 	id: Uuid,
 	number: usize,
 	case: &Case,
-	files: &[(String, &str, String)]
+	files: &[(String, &str, String)],
 ) -> Value {
 	let player = case.player.clone().unwrap_or_else(|| "Player".to_owned());
 	let by_source: HashMap<&str, &str> = files
@@ -352,7 +352,7 @@ impl ReplayStub {
 		guard: Guardrails,
 		key_ref: &str,
 		prompt_version: &'static str,
-		main_model: Model
+		main_model: Model,
 	) -> (Self, Vec<(Uuid, String)>) {
 		let mut tickets = HashMap::new();
 		let mut attachments = HashMap::new();
@@ -367,7 +367,7 @@ impl ReplayStub {
 					let uuid = Uuid::now_v7().to_string();
 					attachments.insert(
 						uuid.clone(),
-						(id, file.text.clone().unwrap_or_default())
+						(id, file.text.clone().unwrap_or_default()),
 					);
 					(uuid, file.kind.as_str(), file.id.clone())
 				})
@@ -404,8 +404,8 @@ impl ReplayStub {
 				turns: HashMap::new(),
 				active: HashMap::new(),
 				handed: HashSet::new(),
-				issue_number: 0
-			})
+				issue_number: 0,
+			}),
 		};
 		(stub, ids)
 	}
@@ -428,12 +428,12 @@ impl ReplayStub {
 			live.records.entry(ticket).or_default().handoff = Some(Handoff {
 				reason: (*reason).to_owned(),
 				summary: String::new(),
-				by: "backend".to_owned()
+				by: "backend".to_owned(),
 			});
 			return Err(failure(
 				409,
 				"not_agent_owned",
-				"The ticket went to a person"
+				"The ticket went to a person",
 			));
 		}
 		if live.active.contains_key(&ticket) {
@@ -476,14 +476,14 @@ impl ReplayStub {
 			return Err(failure(
 				409,
 				"not_agent_owned",
-				"A person has this ticket now"
+				"A person has this ticket now",
 			));
 		}
 		if turn.is_none() || live.active.get(&ticket) != turn.as_ref() {
 			return Err(failure(
 				409,
 				"turn_stale",
-				"This turn no longer holds the ticket"
+				"This turn no longer holds the ticket",
 			));
 		}
 		Ok(())
@@ -494,7 +494,7 @@ impl ReplayStub {
 		live.records.entry(ticket).or_default().handoff = Some(Handoff {
 			reason: reason.to_owned(),
 			summary,
-			by: by.to_owned()
+			by: by.to_owned(),
 		});
 	}
 
@@ -507,7 +507,7 @@ impl ReplayStub {
 			macro_id: text(body, "macro_id"),
 			article_id: text(body, "article_id"),
 			guardrail: None,
-			held_links: Vec::new()
+			held_links: Vec::new(),
 		};
 		if let Some(problem) = self.guard.check(&content) {
 			reply.guardrail = Some(problem.to_owned());
@@ -517,7 +517,7 @@ impl ReplayStub {
 				409,
 				"guardrail",
 				"The reply failed a guardrail. It was kept as a note and the ticket \
-				 went to a person."
+				 went to a person.",
 			));
 		}
 		let held = self.guard.off_allowlist(&content);
@@ -543,7 +543,7 @@ impl ReplayStub {
 			return Err(failure(
 				422,
 				"invalid",
-				"status must be pending, on_hold or resolved"
+				"status must be pending, on_hold or resolved",
 			));
 		}
 		let resolution = text(body, "resolution");
@@ -556,7 +556,7 @@ impl ReplayStub {
 			return Err(failure(
 				422,
 				"invalid",
-				"resolution_detail is required with third_party_mod"
+				"resolution_detail is required with third_party_mod",
 			));
 		}
 		if resolution.as_deref() == Some("bug_filed")
@@ -566,7 +566,7 @@ impl ReplayStub {
 			return Err(failure(
 				422,
 				"invalid",
-				"bug_filed needs a filed issue linked to the ticket"
+				"bug_filed needs a filed issue linked to the ticket",
 			));
 		}
 		if status.is_some() {
@@ -588,7 +588,7 @@ impl ReplayStub {
 		&self,
 		name: &str,
 		ticket: Uuid,
-		body: &Value
+		body: &Value,
 	) -> Result<Value, CallFailure> {
 		let mut live = self.live();
 		Self::writable(&live, ticket, body)?;
@@ -605,7 +605,7 @@ impl ReplayStub {
 			issue["repo"] = body.get("repo").cloned().unwrap_or(Value::Null);
 			live.records.entry(ticket).or_default().issues.push(issue);
 			return Ok(
-				json!({ "issue_id": Uuid::now_v7(), "number": number, "state": "open" })
+				json!({ "issue_id": Uuid::now_v7(), "number": number, "state": "open" }),
 			);
 		}
 		if name == "support_agent_link_issue" {
@@ -631,18 +631,20 @@ impl ReplayStub {
 		}
 		let record = live.records.entry(ticket).or_default();
 		match name {
-			"support_agent_note" =>
-				record.notes.push(text(body, "content").unwrap_or_default()),
+			"support_agent_note" => {
+				record.notes.push(text(body, "content").unwrap_or_default())
+			}
 			"support_agent_requests" => record.requests.extend(
 				body.get("kinds")
 					.and_then(Value::as_array)
 					.into_iter()
 					.flatten()
 					.filter_map(Value::as_str)
-					.map(str::to_owned)
+					.map(str::to_owned),
 			),
-			"support_agent_add_release_watch" =>
-				record.release_watches.push(body.clone()),
+			"support_agent_add_release_watch" => {
+				record.release_watches.push(body.clone())
+			}
 			"support_agent_join_incident" => record
 				.incidents
 				.push(text(body, "incident_id").unwrap_or_default()),
@@ -668,7 +670,7 @@ impl ReplayStub {
 			return Err(failure(
 				409,
 				"turn_stale",
-				"This turn no longer holds the ticket"
+				"This turn no longer holds the ticket",
 			));
 		}
 		if content.is_empty() {
@@ -762,7 +764,9 @@ impl ReplayStub {
 }
 
 impl Stub for ReplayStub {
-	fn tools(&self) -> &HashSet<String> { &self.tools }
+	fn tools(&self) -> &HashSet<String> {
+		&self.tools
+	}
 
 	fn call(&self, name: &str, arguments: Value) -> Result<Value, CallFailure> {
 		if name != "support_agent_usage" {
@@ -781,8 +785,9 @@ impl Stub for ReplayStub {
 				self.usage(&arguments);
 				Ok(json!({}))
 			}
-			"support_agent_key_empty" =>
-				Err(failure(503, "agent_paused", "Every key is out of credit")),
+			"support_agent_key_empty" => {
+				Err(failure(503, "agent_paused", "Every key is out of credit"))
+			}
 			"screen_support_agent_digest" => Ok(json!({
 				"clean": true,
 				"digest": body.get("text").cloned().unwrap_or(Value::Null)
@@ -799,7 +804,7 @@ impl Stub for ReplayStub {
 						matches(
 							entry,
 							query,
-							arguments.get("category").and_then(Value::as_str)
+							arguments.get("category").and_then(Value::as_str),
 						)
 					})
 					.map(|entry| {
@@ -833,7 +838,7 @@ impl Stub for ReplayStub {
 						matches(
 							entry,
 							arguments.get("q").and_then(Value::as_str),
-							arguments.get("category").and_then(Value::as_str)
+							arguments.get("category").and_then(Value::as_str),
 						)
 					})
 					.collect();
@@ -852,7 +857,7 @@ impl Stub for ReplayStub {
 						}) && matches(
 							entry,
 							arguments.get("q").and_then(Value::as_str),
-							None
+							None,
 						)
 					})
 					.collect();
@@ -871,7 +876,7 @@ impl Stub for ReplayStub {
 						live.records.entry(id).or_default();
 						json!({ "ok": true })
 					}),
-					None => Err(failure(404, "not_found", ""))
+					None => Err(failure(404, "not_found", "")),
 				}
 			}
 			"support_agent_incident_candidate" | "support_agent_kb_gap" => {
@@ -897,7 +902,7 @@ impl Stub for ReplayStub {
 			}
 			_ => ticket
 				.ok_or_else(|| failure(404, "not_found", ""))
-				.and_then(|id| self.ticket_write(name, id, &body))
+				.and_then(|id| self.ticket_write(name, id, &body)),
 		};
 		if let Err(error) = &result {
 			self.reject(&arguments, error);

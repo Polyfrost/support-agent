@@ -11,7 +11,7 @@ const WRAP_CLOSE: &str = "</untrusted>";
 pub struct Digest {
 	pub attachment_id: String,
 	pub text: String,
-	pub raw: String
+	pub raw: String,
 }
 
 pub struct KbArticle {
@@ -19,7 +19,7 @@ pub struct KbArticle {
 	pub title: String,
 	pub category: String,
 	pub stale: bool,
-	pub body: String
+	pub body: String,
 }
 
 #[derive(Clone)]
@@ -27,7 +27,7 @@ pub struct RawSlice {
 	pub order: usize,
 	pub rank: usize,
 	pub label: String,
-	pub body: String
+	pub body: String,
 }
 
 pub struct TurnView<'a> {
@@ -37,14 +37,14 @@ pub struct TurnView<'a> {
 	pub digests: &'a [Digest],
 	pub articles: &'a [KbArticle],
 	pub model: Model,
-	pub opus_on: bool
+	pub opus_on: bool,
 }
 
 pub fn text(value: &Value, key: &str) -> String {
 	match value.get(key) {
 		Some(Value::String(text)) => text.clone(),
 		Some(Value::Null) | None => String::new(),
-		Some(other) => other.to_string()
+		Some(other) => other.to_string(),
 	}
 }
 
@@ -74,7 +74,7 @@ fn attr(text: &str) -> String {
 		.map(|character| match character {
 			'"' => '\'',
 			'<' | '>' | '\n' | '\r' => ' ',
-			other => other
+			other => other,
 		})
 		.collect()
 }
@@ -94,7 +94,7 @@ fn escape(text: &str) -> String {
 			'&' => escaped.push_str("&amp;"),
 			'<' => escaped.push_str("&lt;"),
 			'>' => escaped.push_str("&gt;"),
-			other => escaped.push(other)
+			other => escaped.push(other),
 		}
 	}
 	escaped
@@ -137,7 +137,7 @@ fn write_plain(value: &Value, depth: usize, out: &mut String) {
 		Value::Bool(_) | Value::Number(_) => {
 			let _ = writeln!(out, "{indent}{value}");
 		}
-		Value::Array(items) =>
+		Value::Array(items) => {
 			for item in items {
 				if item.is_object() || item.is_array() {
 					let _ = writeln!(out, "{indent}-");
@@ -145,8 +145,9 @@ fn write_plain(value: &Value, depth: usize, out: &mut String) {
 				} else {
 					let _ = writeln!(out, "{indent}- {}", scalar(item));
 				}
-			},
-		Value::Object(map) =>
+			}
+		}
+		Value::Object(map) => {
 			for (key, field) in map {
 				match field {
 					Value::Null => {}
@@ -158,7 +159,8 @@ fn write_plain(value: &Value, depth: usize, out: &mut String) {
 						let _ = writeln!(out, "{indent}{key}: {}", scalar(other));
 					}
 				}
-			},
+			}
+		}
 	}
 }
 
@@ -166,7 +168,7 @@ fn scalar(value: &Value) -> String {
 	match value {
 		Value::String(text) => text.clone(),
 		Value::Null => String::new(),
-		other => other.to_string()
+		other => other.to_string(),
 	}
 }
 
@@ -187,7 +189,7 @@ fn time(value: &Value) -> Option<DateTime<FixedOffset>> {
 fn author(kind: &str) -> &str {
 	match kind {
 		"contact" => "player",
-		other => other
+		other => other,
 	}
 }
 
@@ -282,7 +284,7 @@ fn projects(ticket: &Value) -> String {
 					attr(&text(project, "slug")),
 					attr(&text(project, "name"))
 				),
-				None => format!("<project id=\"{id}\"/>")
+				None => format!("<project id=\"{id}\"/>"),
 			}
 		})
 		.collect::<Vec<_>>()
@@ -341,7 +343,7 @@ fn whispers(ticket: &Value, out: &mut String) {
 			.iter()
 			.rfind(|message| match (time(message), at) {
 				(Some(sent), Some(at)) => sent <= at,
-				_ => false
+				_ => false,
 			})
 			.map(|message| text(message, "id"))
 			.unwrap_or_default();
@@ -404,7 +406,7 @@ fn history(history: Option<&Value>) -> String {
 	};
 	let past = match history {
 		Value::Array(items) => items.as_slice(),
-		other => items(other, "tickets")
+		other => items(other, "tickets"),
 	};
 	past.iter()
 		.map(|ticket| {
@@ -429,7 +431,7 @@ fn history(history: Option<&Value>) -> String {
 fn incident_label(ticket: &Value) -> String {
 	match ticket.get("incident") {
 		Some(incident) if incident.is_object() => attr(&text(incident, "title")),
-		_ => "none".to_owned()
+		_ => "none".to_owned(),
 	}
 }
 
@@ -455,7 +457,7 @@ pub fn turn_message(view: &TurnView<'_>) -> String {
 	let linked = match ticket.get("linked").and_then(Value::as_bool) {
 		Some(true) => "yes",
 		Some(false) => "no",
-		None => "unknown"
+		None => "unknown",
 	};
 	let tags = items(ticket, "tags")
 		.iter()
@@ -545,7 +547,11 @@ pub fn turn_message(view: &TurnView<'_>) -> String {
 		let workaround = text(issue, "workaround");
 		let workaround = workaround.trim();
 		if !workaround.is_empty() {
-			let _ = writeln!(out, "<workaround>{}</workaround>", slot("staff", workaround));
+			let _ = writeln!(
+				out,
+				"<workaround>{}</workaround>",
+				slot("staff", workaround)
+			);
 		}
 		out.push_str("</matching_issue>\n");
 	}

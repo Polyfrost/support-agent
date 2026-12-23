@@ -3,7 +3,7 @@ use std::{collections::HashMap, sync::Mutex, time::Duration};
 use serde_json::{Value, json};
 use tokio::{
 	sync::watch,
-	time::{Instant, interval}
+	time::{Instant, interval},
 };
 use uuid::Uuid;
 
@@ -19,19 +19,19 @@ struct Entry {
 	model: Model,
 	body: Value,
 	last_start: Instant,
-	turn_ended: Instant
+	turn_ended: Instant,
 }
 
 #[derive(Default)]
 pub struct KeepAlive {
-	entries: Mutex<HashMap<Uuid, Entry>>
+	entries: Mutex<HashMap<Uuid, Entry>>,
 }
 
 struct Due {
 	ticket_id: Uuid,
 	key_ref: String,
 	model: Model,
-	body: Value
+	body: Value,
 }
 
 fn has_image(body: &Value) -> bool {
@@ -51,7 +51,7 @@ impl KeepAlive {
 		key_ref: &str,
 		model: Model,
 		mut body: Value,
-		last_start: Instant
+		last_start: Instant,
 	) {
 		// Player images make the request large, not worth an hour of cache refreshes.
 		if has_image(&body) {
@@ -63,13 +63,16 @@ impl KeepAlive {
 			map.remove("fallbacks");
 		}
 		if let Ok(mut entries) = self.entries.lock() {
-			entries.insert(ticket_id, Entry {
-				key_ref: key_ref.to_owned(),
-				model,
-				body,
-				last_start,
-				turn_ended: Instant::now()
-			});
+			entries.insert(
+				ticket_id,
+				Entry {
+					key_ref: key_ref.to_owned(),
+					model,
+					body,
+					last_start,
+					turn_ended: Instant::now(),
+				},
+			);
 		}
 	}
 
@@ -93,7 +96,7 @@ impl KeepAlive {
 					ticket_id: *ticket_id,
 					key_ref: entry.key_ref.clone(),
 					model: entry.model,
-					body: entry.body.clone()
+					body: entry.body.clone(),
 				}
 			})
 			.collect()

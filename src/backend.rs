@@ -1,28 +1,24 @@
 use std::{
 	collections::{HashMap, HashSet},
 	sync::{
-		Arc,
-		Mutex as StdMutex,
-		atomic::{AtomicBool, Ordering}
+		Arc, Mutex as StdMutex,
+		atomic::{AtomicBool, Ordering},
 	},
-	time::{Duration, Instant}
+	time::{Duration, Instant},
 };
 
 use reqwest::{
 	Client,
-	header::{HeaderName, HeaderValue}
+	header::{HeaderName, HeaderValue},
 };
 use rmcp::{
-	Peer,
-	RoleClient,
-	ServiceError,
-	ServiceExt,
+	Peer, RoleClient, ServiceError, ServiceExt,
 	model::{CallToolRequestParams, CallToolResult},
 	service::RunningService,
 	transport::{
 		StreamableHttpClientTransport,
-		streamable_http_client::StreamableHttpClientTransportConfig
-	}
+		streamable_http_client::StreamableHttpClientTransportConfig,
+	},
 };
 use serde::Deserialize;
 use serde_json::Value;
@@ -42,7 +38,7 @@ pub const REQUIRED_TOOLS: &[&str] = &[
 	"start_support_agent_turn",
 	"end_support_agent_turn",
 	"get_support_agent_ticket",
-	"support_agent_reply"
+	"support_agent_reply",
 ];
 pub const TOKEN_HINT: &str = "give the worker's API token the support_agent scope and the \
 	 SUPPORT_AGENT permission, then restart the worker";
@@ -52,7 +48,7 @@ pub struct ToolError {
 	pub status: u16,
 	pub code: String,
 	pub retry_after: Option<Duration>,
-	pub text: String
+	pub text: String,
 }
 
 impl ToolError {
@@ -68,7 +64,7 @@ pub enum CallFailure {
 	#[error("the tool answered {}: {}", .0.status, .0.code)]
 	Tool(ToolError),
 	#[error("couldn't reach the backend: {0}")]
-	Connection(String)
+	Connection(String),
 }
 
 #[derive(Debug, Deserialize)]
@@ -76,7 +72,7 @@ struct Failure {
 	#[serde(default)]
 	status: u16,
 	#[serde(default)]
-	error: String
+	error: String,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -84,12 +80,12 @@ struct ErrorBody {
 	#[serde(default)]
 	error: String,
 	#[serde(default)]
-	retry_after: Option<u64>
+	retry_after: Option<u64>,
 }
 
 struct Session {
 	service: RunningService<RoleClient, ()>,
-	tools: HashSet<String>
+	tools: HashSet<String>,
 }
 
 pub trait Stub: Send + Sync {
@@ -106,7 +102,7 @@ pub struct Backend {
 	missing: StdMutex<HashSet<String>>,
 	stub: Option<Arc<dyn Stub>>,
 	stale: AtomicBool,
-	relisted: StdMutex<Option<Instant>>
+	relisted: StdMutex<Option<Instant>>,
 }
 
 pub fn lacking(tools: &HashSet<String>) -> Vec<&'static str> {
@@ -160,7 +156,7 @@ fn tool_error(text: String) -> ToolError {
 		status,
 		code: body.error,
 		retry_after: body.retry_after.map(Duration::from_secs),
-		text
+		text,
 	}
 }
 
@@ -169,16 +165,16 @@ impl Backend {
 		http: Client,
 		base: &str,
 		token: &Secret,
-		run_id: Uuid
+		run_id: Uuid,
 	) -> Result<Self, String> {
 		let mut headers = HashMap::new();
 		headers.insert(
 			HeaderName::from_static(TOKEN_HEADER),
-			header_value(token.expose())?
+			header_value(token.expose())?,
 		);
 		headers.insert(
 			HeaderName::from_static(RUN_HEADER),
-			header_value(&run_id.to_string())?
+			header_value(&run_id.to_string())?,
 		);
 		Ok(Self {
 			url: format!("{base}/mcp"),
@@ -188,7 +184,7 @@ impl Backend {
 			missing: StdMutex::new(HashSet::new()),
 			stub: None,
 			stale: AtomicBool::new(false),
-			relisted: StdMutex::new(None)
+			relisted: StdMutex::new(None),
 		})
 	}
 
@@ -201,7 +197,7 @@ impl Backend {
 			missing: StdMutex::new(HashSet::new()),
 			stub: Some(stub),
 			stale: AtomicBool::new(false),
-			relisted: StdMutex::new(None)
+			relisted: StdMutex::new(None),
 		}
 	}
 
@@ -336,7 +332,7 @@ impl Backend {
 		}
 		let arguments = match arguments {
 			Value::Object(map) => map,
-			_ => serde_json::Map::new()
+			_ => serde_json::Map::new(),
 		};
 		let mut last = String::new();
 		for attempt in 0..=RECONNECT_WAITS.len() {
@@ -379,7 +375,7 @@ impl Backend {
 						status: 0,
 						code: "mcp_error".to_owned(),
 						retry_after: None,
-						text: error.message.to_string()
+						text: error.message.to_string(),
 					}));
 				}
 				Err(error) => {
@@ -395,5 +391,7 @@ impl Backend {
 		Err(CallFailure::Connection(last))
 	}
 
-	pub async fn close(&self) { self.reset().await; }
+	pub async fn close(&self) {
+		self.reset().await;
+	}
 }

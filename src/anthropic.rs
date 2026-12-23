@@ -20,14 +20,14 @@ const SPEND_LIMIT: &str = "enforced_spend_limit_reached";
 pub enum Model {
 	Haiku,
 	Sonnet,
-	Opus
+	Opus,
 }
 
 struct Prices {
 	input: f64,
 	output: f64,
 	write: f64,
-	read: f64
+	read: f64,
 }
 
 impl Model {
@@ -35,7 +35,7 @@ impl Model {
 		match self {
 			Self::Haiku => "claude-haiku-5-5",
 			Self::Sonnet => "claude-sonnet-5-6",
-			Self::Opus => "claude-opus-5-6"
+			Self::Opus => "claude-opus-5-6",
 		}
 	}
 
@@ -43,7 +43,7 @@ impl Model {
 		match self {
 			Self::Haiku => "haiku",
 			Self::Sonnet => "sonnet",
-			Self::Opus => "opus"
+			Self::Opus => "opus",
 		}
 	}
 
@@ -52,7 +52,7 @@ impl Model {
 			"haiku" => Some(Self::Haiku),
 			"sonnet" => Some(Self::Sonnet),
 			"opus" => Some(Self::Opus),
-			_ => None
+			_ => None,
 		}
 	}
 
@@ -65,7 +65,9 @@ impl Model {
 		})
 	}
 
-	pub fn has_fallbacks(self) -> bool { matches!(self, Self::Sonnet | Self::Opus) }
+	pub fn has_fallbacks(self) -> bool {
+		matches!(self, Self::Sonnet | Self::Opus)
+	}
 
 	fn prices(self, prompt_tokens: u64) -> Prices {
 		match self {
@@ -73,26 +75,26 @@ impl Model {
 				input: 0.50,
 				output: 2.50,
 				write: 0.625,
-				read: 0.05
+				read: 0.05,
 			},
 			Self::Haiku => Prices {
 				input: 0.10,
 				output: 0.50,
 				write: 0.125,
-				read: 0.01
+				read: 0.01,
 			},
 			Self::Sonnet => Prices {
 				input: 2.00,
 				output: 10.00,
 				write: 2.50,
-				read: 0.10
+				read: 0.10,
 			},
 			Self::Opus => Prices {
 				input: 4.00,
 				output: 20.00,
 				write: 5.00,
-				read: 0.20
-			}
+				read: 0.20,
+			},
 		}
 	}
 }
@@ -106,14 +108,16 @@ pub struct Usage {
 	#[serde(default)]
 	pub cache_creation_input_tokens: u64,
 	#[serde(default)]
-	pub cache_read_input_tokens: u64
+	pub cache_read_input_tokens: u64,
 }
 
 #[expect(
 	clippy::cast_precision_loss,
 	reason = "token counts stay far below 2^52"
 )]
-fn per_million(tokens: u64, price: f64) -> f64 { tokens as f64 * price / 1_000_000.0 }
+fn per_million(tokens: u64, price: f64) -> f64 {
+	tokens as f64 * price / 1_000_000.0
+}
 
 impl Usage {
 	pub fn prompt(&self) -> u64 {
@@ -136,7 +140,7 @@ pub struct StopDetails {
 	#[serde(default)]
 	pub category: Option<String>,
 	#[serde(default)]
-	pub explanation: Option<String>
+	pub explanation: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -150,11 +154,13 @@ pub struct Message {
 	#[serde(default)]
 	pub stop_details: Option<StopDetails>,
 	#[serde(default)]
-	pub usage: Usage
+	pub usage: Usage,
 }
 
 impl Message {
-	pub fn refused(&self) -> bool { self.stop_reason.as_deref() == Some("refusal") }
+	pub fn refused(&self) -> bool {
+		self.stop_reason.as_deref() == Some("refusal")
+	}
 
 	pub fn refusal_reason(&self) -> String {
 		let details = self.stop_details.as_ref();
@@ -166,7 +172,7 @@ impl Message {
 			Some(category) => {
 				format!("The model declined to answer (category: {category}).")
 			}
-			None => "The model declined to answer (no category given).".to_owned()
+			None => "The model declined to answer (no category given).".to_owned(),
 		};
 		if let Some(explanation) = details
 			.and_then(|details| details.explanation.as_deref())
@@ -205,18 +211,18 @@ pub enum CallError {
 	Api {
 		status: u16,
 		kind: String,
-		message: String
+		message: String,
 	},
 	#[error("the request failed: {0}")]
 	Transport(String),
 	#[error("the turn ran out of time")]
-	Deadline
+	Deadline,
 }
 
 #[derive(Debug, Default, Deserialize)]
 struct ErrorBody {
 	#[serde(default)]
-	error: ErrorDetail
+	error: ErrorDetail,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -226,13 +232,13 @@ struct ErrorDetail {
 	#[serde(default)]
 	message: String,
 	#[serde(default)]
-	details: Option<ErrorCode>
+	details: Option<ErrorCode>,
 }
 
 #[derive(Debug, Default, Deserialize)]
 struct ErrorCode {
 	#[serde(default)]
-	error_code: Option<String>
+	error_code: Option<String>,
 }
 
 fn retry_after(headers: &HeaderMap) -> Option<Duration> {
@@ -244,7 +250,9 @@ fn retry_after(headers: &HeaderMap) -> Option<Duration> {
 		.map(Duration::from_secs_f64)
 }
 
-fn backoff(attempt: u32) -> Duration { Duration::from_secs(1 << attempt.min(5)) }
+fn backoff(attempt: u32) -> Duration {
+	Duration::from_secs(1 << attempt.min(5))
+}
 
 fn is_balance(status: StatusCode, error: &ErrorDetail) -> bool {
 	let code = error
@@ -271,7 +279,7 @@ pub struct Anthropic {
 	http: Client,
 	base: String,
 	keys: HashMap<String, Secret>,
-	fake: Option<Arc<dyn FakeModel>>
+	fake: Option<Arc<dyn FakeModel>>,
 }
 
 impl Anthropic {
@@ -280,7 +288,7 @@ impl Anthropic {
 			http,
 			base,
 			keys,
-			fake: None
+			fake: None,
 		}
 	}
 
@@ -289,17 +297,19 @@ impl Anthropic {
 			http,
 			base: String::new(),
 			keys: HashMap::from([(key_ref.to_owned(), Secret::new(String::new()))]),
-			fake: Some(fake)
+			fake: Some(fake),
 		}
 	}
 
-	pub fn has_key(&self, key_ref: &str) -> bool { self.keys.contains_key(key_ref) }
+	pub fn has_key(&self, key_ref: &str) -> bool {
+		self.keys.contains_key(key_ref)
+	}
 
 	pub async fn create(
 		&self,
 		key_ref: &str,
 		body: &Value,
-		deadline: Instant
+		deadline: Instant,
 	) -> Result<Message, CallError> {
 		let key = self
 			.keys
@@ -354,7 +364,7 @@ impl Anthropic {
 						return Err(CallError::Api {
 							status: status.as_u16(),
 							kind: error.kind,
-							message: error.message
+							message: error.message,
 						});
 					}
 					if rate_limited {
@@ -368,7 +378,7 @@ impl Anthropic {
 				Err(error) => {
 					if failures >= MAX_RETRIES {
 						return Err(CallError::Transport(
-							error.without_url().to_string()
+							error.without_url().to_string(),
 						));
 					}
 					failures += 1;

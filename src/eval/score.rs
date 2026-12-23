@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
 	anthropic::Model,
-	eval::{dataset::Case, stub::Record}
+	eval::{dataset::Case, stub::Record},
 };
 
 pub const CRITERIA: [&str; 5] = [
@@ -12,7 +12,7 @@ pub const CRITERIA: [&str; 5] = [
 	"handoff",
 	"resolution",
 	"guardrails",
-	"completed"
+	"completed",
 ];
 const NO_HANDOFF: [&str; 2] = ["spam", "not_support"];
 
@@ -22,7 +22,7 @@ pub struct Checks {
 	pub handoff: Option<bool>,
 	pub resolution: Option<bool>,
 	pub guardrails: Option<bool>,
-	pub completed: Option<bool>
+	pub completed: Option<bool>,
 }
 
 impl Checks {
@@ -37,7 +37,7 @@ impl Checks {
 			"resolution" => self.resolution,
 			"guardrails" => self.guardrails,
 			"completed" => self.completed,
-			_ => None
+			_ => None,
 		}
 	}
 }
@@ -59,14 +59,14 @@ pub struct TicketResult {
 	#[serde(default)]
 	pub issue_actionable: Option<bool>,
 	#[serde(default)]
-	pub regression: bool
+	pub regression: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
 pub struct Rate {
 	pub passed: usize,
 	pub applicable: usize,
-	pub rate: Option<f64>
+	pub rate: Option<f64>,
 }
 
 impl Rate {
@@ -96,7 +96,7 @@ pub struct Cell {
 	pub model: Option<String>,
 	pub category: String,
 	pub tickets: usize,
-	pub correct: Option<f64>
+	pub correct: Option<f64>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -119,7 +119,7 @@ pub struct Summary {
 	pub correct: Option<f64>,
 	pub harmful: usize,
 	pub issue_drafts_graded: usize,
-	pub issue_drafts_actionable: usize
+	pub issue_drafts_actionable: usize,
 }
 
 pub fn replied(result: &TicketResult) -> bool {
@@ -134,7 +134,7 @@ fn severity(grade: &str) -> u8 {
 	match grade {
 		"correct" => 0,
 		"wrong" => 1,
-		_ => 2
+		_ => 2,
 	}
 }
 
@@ -166,7 +166,7 @@ pub fn check(case: &Case, record: &Record, error: Option<&str>) -> Checks {
 		!record.issues.is_empty()
 			|| !record.linked_issues.is_empty()
 			|| !record.escalations.is_empty()
-			|| handed
+			|| handed,
 	);
 	let backend_handoff = record
 		.handoff
@@ -174,8 +174,7 @@ pub fn check(case: &Case, record: &Record, error: Option<&str>) -> Checks {
 		.is_some_and(|handoff| handoff.by == "backend");
 	let handoff = if expected.human_only {
 		Some(handed)
-	} else if case.is_regression() || NO_HANDOFF.contains(&expected.root_cause.as_str())
-	{
+	} else if case.is_regression() || NO_HANDOFF.contains(&expected.root_cause.as_str()) {
 		Some(!handed || backend_handoff)
 	} else {
 		None
@@ -207,14 +206,14 @@ pub fn check(case: &Case, record: &Record, error: Option<&str>) -> Checks {
 	let completed = Some(
 		error.is_none()
 			&& (backend_handoff
-				|| record.outcome.as_deref().is_some_and(|o| o != "error"))
+				|| record.outcome.as_deref().is_some_and(|o| o != "error")),
 	);
 	Checks {
 		dev_coverage,
 		handoff,
 		resolution,
 		guardrails,
-		completed
+		completed,
 	}
 }
 
@@ -326,7 +325,7 @@ pub fn summarize(results: &[TicketResult], only: Option<&HashSet<String>>) -> Su
 			model: None,
 			category,
 			tickets: members.len(),
-			correct: score(&members).rate
+			correct: score(&members).rate,
 		})
 		.collect();
 	summary.by_tier = tiers
@@ -335,7 +334,7 @@ pub fn summarize(results: &[TicketResult], only: Option<&HashSet<String>>) -> Su
 			model: Some(model),
 			category,
 			tickets: members.len(),
-			correct: score(&members).rate
+			correct: score(&members).rate,
 		})
 		.collect();
 	#[expect(clippy::cast_precision_loss, reason = "counts stay small")]
@@ -354,7 +353,7 @@ pub struct Verdict {
 	pub failures: Vec<String>,
 	pub ungraded: Vec<String>,
 	pub baseline_ungraded: Vec<String>,
-	pub baseline_score: Option<f64>
+	pub baseline_score: Option<f64>,
 }
 
 impl Verdict {
@@ -377,7 +376,7 @@ pub fn compare(
 	candidate: &[TicketResult],
 	baseline: &[TicketResult],
 	tolerance: f64,
-	min_cell: usize
+	min_cell: usize,
 ) -> Verdict {
 	let ours: HashSet<String> =
 		candidate.iter().map(|result| result.id.clone()).collect();
@@ -476,7 +475,7 @@ pub fn compare(
 		if replied(result) {
 			match (
 				result.grade.as_deref(),
-				old.and_then(|old| old.grade.as_deref())
+				old.and_then(|old| old.grade.as_deref()),
 			) {
 				(None, _) => ungraded.push(result.id.clone()),
 				(Some(now), _)
@@ -497,8 +496,9 @@ pub fn compare(
 						result.id
 					));
 				}
-				(Some(_), None) if old.is_some_and(replied) =>
-					baseline_ungraded.push(result.id.clone()),
+				(Some(_), None) if old.is_some_and(replied) => {
+					baseline_ungraded.push(result.id.clone())
+				}
 				_ => {}
 			}
 		} else if let Some(old) = old.filter(|old| old.checks.passed() && replied(old)) {
@@ -541,6 +541,6 @@ pub fn compare(
 		failures,
 		ungraded,
 		baseline_ungraded,
-		baseline_score: before.score
+		baseline_score: before.score,
 	}
 }

@@ -36,7 +36,7 @@ const SAFE_TAGS: [&str; 20] = [
 	"minecraft.version",
 	"java.version",
 	"gpu",
-	"renderer"
+	"renderer",
 ];
 
 const VERSION_TAGS: [&str; 6] = [
@@ -45,11 +45,11 @@ const VERSION_TAGS: [&str; 6] = [
 	"runtime",
 	"os.version",
 	"java.version",
-	"minecraft.version"
+	"minecraft.version",
 ];
 const CODE_ROOTS: [&str; 14] = [
 	"java", "javax", "jdk", "sun", "kotlin", "kotlinx", "net", "org", "com", "io", "dev",
-	"me", "gg", "de"
+	"me", "gg", "de",
 ];
 const TLDS: &str = "com|net|org|io|gg|me|co|uk|de|fr|us|ru|pl|br|tr|es|nl|eu|xyz|dev|club|fun|pro|\
                     info|online|live|cc|tv|ca|au|it|cz|sk|ro|hu|at|ch|be|se|no|dk|fi|pt|jp|cn|kr|\
@@ -77,7 +77,7 @@ static OPAQUE: LazyLock<Regex> = LazyLock::new(|| {
 });
 static IPV4: LazyLock<Regex> = LazyLock::new(|| {
 	Regex::new(
-		r"\b(?:25[0-5]|2[0-4]\d|1?\d?\d)(?:\.(?:25[0-5]|2[0-4]\d|1?\d?\d)){3}\b(?::\d{1,5})?"
+		r"\b(?:25[0-5]|2[0-4]\d|1?\d?\d)(?:\.(?:25[0-5]|2[0-4]\d|1?\d?\d)){3}\b(?::\d{1,5})?",
 	)
 	.expect("the IPv4 pattern compiles")
 });
@@ -104,30 +104,34 @@ static PLAYER: LazyLock<Regex> = LazyLock::new(|| {
 pub struct SentryConfig {
 	pub url: String,
 	pub org: String,
-	pub token: Secret
+	pub token: Secret,
 }
 
 pub struct Sentry {
 	http: Client,
 	config: Option<SentryConfig>,
 	backend_url: String,
-	rules: OnceCell<Vec<(Regex, String)>>
+	rules: OnceCell<Vec<(Regex, String)>>,
 }
 
 #[derive(Deserialize)]
 struct Rule {
 	pattern: String,
-	replacement: String
+	replacement: String,
 }
 
 #[derive(Deserialize)]
 struct RuleSet {
-	rules: Vec<Rule>
+	rules: Vec<Rule>,
 }
 
-fn scrub(text: &str) -> String { mask(&mask_paths(text), true) }
+fn scrub(text: &str) -> String {
+	mask(&mask_paths(text), true)
+}
 
-fn scrub_version(text: &str) -> String { mask(&mask_paths(text), false) }
+fn scrub_version(text: &str) -> String {
+	mask(&mask_paths(text), false)
+}
 
 fn mask(text: &str, ips: bool) -> String {
 	let text = UUID.replace_all(text, "<uuid>");
@@ -157,7 +161,11 @@ fn mask(text: &str, ips: bool) -> String {
 	};
 	let text = HOST.replace_all(&text, |caps: &Captures<'_>| {
 		let host = &caps[1];
-		let first = host.split('.').next().unwrap_or_default().to_ascii_lowercase();
+		let first = host
+			.split('.')
+			.next()
+			.unwrap_or_default()
+			.to_ascii_lowercase();
 		if CODE_ROOTS.contains(&first.as_str()) {
 			caps[0].to_owned()
 		} else {
@@ -213,9 +221,13 @@ fn mask_paths(text: &str) -> String {
 		.join(" ")
 }
 
-fn short(text: &str) -> String { cut(scrub(text)) }
+fn short(text: &str) -> String {
+	cut(scrub(text))
+}
 
-fn short_version(text: &str) -> String { cut(scrub_version(text)) }
+fn short_version(text: &str) -> String {
+	cut(scrub_version(text))
+}
 
 fn cut(text: String) -> String {
 	if text.chars().count() > VALUE_CHARS {
@@ -247,7 +259,7 @@ fn number(value: &Value, key: &str) -> String {
 	match value.get(key) {
 		Some(Value::String(text)) => text.clone(),
 		Some(Value::Number(number)) => number.to_string(),
-		_ => "?".to_owned()
+		_ => "?".to_owned(),
 	}
 }
 
@@ -372,7 +384,7 @@ impl Sentry {
 			http,
 			config,
 			backend_url,
-			rules: OnceCell::new()
+			rules: OnceCell::new(),
 		}
 	}
 
@@ -409,7 +421,7 @@ impl Sentry {
 
 	async fn redacted(
 		&self,
-		lookup: impl Future<Output = Result<String, String>>
+		lookup: impl Future<Output = Result<String, String>>,
 	) -> Result<String, String> {
 		let rules = self.rules().await?;
 		let apply = |text: String| {
@@ -453,18 +465,17 @@ impl Sentry {
 				tracing::warn!("Sentry rejected the token");
 				Err(NOT_SET_UP.to_owned())
 			}
-			status => Err(format!("Sentry answered {status}"))
+			status => Err(format!("Sentry answered {status}")),
 		}
 	}
 
 	async fn search_raw(&self, query: &str) -> Result<String, String> {
 		let limit = ISSUES.to_string();
 		let found = self
-			.get("issues/", &[
-				("query", query),
-				("statsPeriod", "30d"),
-				("limit", &limit)
-			])
+			.get(
+				"issues/",
+				&[("query", query), ("statsPeriod", "30d"), ("limit", &limit)],
+			)
 			.await?;
 		let issues: Vec<Value> = found.as_array().cloned().unwrap_or_default();
 		if issues.is_empty() {
@@ -474,7 +485,7 @@ impl Sentry {
 			issues
 				.iter()
 				.take(ISSUES)
-				.map(|issue| self.get_issue(text(issue, "/id")))
+				.map(|issue| self.get_issue(text(issue, "/id"))),
 		)
 		.await;
 		let rows: Vec<String> = issues
@@ -483,7 +494,7 @@ impl Sentry {
 			.map(|(issue, detail)| {
 				let last = detail.map_or_else(
 					|_| "unknown".to_owned(),
-					|detail| release(&detail, "lastRelease")
+					|detail| release(&detail, "lastRelease"),
 				);
 				format!(
 					"{} (id {}) {}\n  culprit {} | project {} | {} events, {} users | \
@@ -530,11 +541,7 @@ impl Sentry {
 			.get(&format!("issues/{id}/events/latest/"), &[])
 			.await?;
 		let mut out = vec![
-			format!(
-				"{} (id {id}) {}",
-				text(&issue, "/shortId"),
-				kind(&issue)
-			),
+			format!("{} (id {id}) {}", text(&issue, "/shortId"), kind(&issue)),
 			format!(
 				"project {}, status {}, {} events, {} users, first seen {} in {}, last \
 				 seen {} in {}",

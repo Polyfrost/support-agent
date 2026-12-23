@@ -9,10 +9,10 @@ const MENTIONS: [&str; 6] = [
 	"<@",
 	"discord.gg/",
 	"discord.com/invite",
-	"discordapp.com/invite"
+	"discordapp.com/invite",
 ];
 const TRAILING: &[char] = &[
-	'.', ',', ';', ':', '!', '?', ')', ']', '}', '\'', '"', '>', '*', '_'
+	'.', ',', ';', ':', '!', '?', ')', ']', '}', '\'', '"', '>', '*', '_',
 ];
 
 fn strings(items: &[&str]) -> Vec<String> {
@@ -26,7 +26,7 @@ pub struct Guardrails {
 	pub money_patterns: Vec<String>,
 	pub secret_patterns: Vec<String>,
 	pub human_keywords: Vec<String>,
-	pub human_only_keywords: Vec<String>
+	pub human_only_keywords: Vec<String>,
 }
 
 impl Default for Guardrails {
@@ -39,7 +39,7 @@ impl Default for Guardrails {
 				"github.com/Polyfrost/",
 				"spark.lucko.me",
 				"minecraft.net",
-				"adoptium.net"
+				"adoptium.net",
 			]),
 			money_patterns: strings(&[
 				"refund",
@@ -47,7 +47,7 @@ impl Default for Guardrails {
 				"free item",
 				"promo code",
 				"payout",
-				"gift code"
+				"gift code",
 			]),
 			secret_patterns: strings(&[
 				"password",
@@ -59,7 +59,7 @@ impl Default for Guardrails {
 				"real name",
 				"how old are you",
 				"home address",
-				"payment details"
+				"payment details",
 			]),
 			human_keywords: strings(&[
 				"human",
@@ -70,7 +70,7 @@ impl Default for Guardrails {
 				"humain",
 				"człowiek",
 				"insan",
-				"человек"
+				"человек",
 			]),
 			human_only_keywords: strings(&[
 				"refund",
@@ -86,8 +86,8 @@ impl Default for Guardrails {
 				"partnership",
 				"lawyer",
 				"legal action",
-				"harassment"
-			])
+				"harassment",
+			]),
 		}
 	}
 }

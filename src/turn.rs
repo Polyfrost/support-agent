@@ -15,7 +15,7 @@ use crate::{
 	mods::Source,
 	render::{self, Digest, KbArticle, RawSlice, TurnView},
 	spark,
-	tools::{self, Kind, USE_OPUS}
+	tools::{self, Kind, USE_OPUS},
 };
 
 const TURN_LIMIT: Duration = Duration::from_secs(285);
@@ -28,8 +28,7 @@ const AUDIT_HOLD: &str = "This is the daily check, so nothing goes to the player
 	 something we owed them didn't happen. If it did (an unanswered message, a promised \
 	 update), call this again with broken_promise saying what. Otherwise fix your notes \
 	 and send nothing.";
-const SLOW_TOOL_NOTE: &str =
-	"That took too long and was stopped. Try something else, or reply with what you have.";
+const SLOW_TOOL_NOTE: &str = "That took too long and was stopped. Try something else, or reply with what you have.";
 const MAX_STEPS: usize = 40;
 const REPLY_WAITS: &str = "Not done: read the issue result first, then call this again.";
 const SCREENING_WAIT: Duration = Duration::from_secs(15);
@@ -48,7 +47,7 @@ const GREPS: [&str; 10] = [
 	"entrypoint",
 	"outofmemory",
 	"renderer",
-	"vulkan"
+	"vulkan",
 ];
 const RAW_LOG_CHARS: usize = 16_000;
 const RAW_TURN_CHARS: usize = 32_000;
@@ -63,7 +62,7 @@ const SLICE_RANKS: [&str; 10] = [
 	"entrypoint",
 	"outofmemory",
 	"renderer",
-	"vulkan"
+	"vulkan",
 ];
 const DIGEST_CACHE: usize = 200;
 const SLICE_BATCH: usize = 4;
@@ -90,7 +89,7 @@ pub enum Disposition {
 	Done,
 	RetryAfter(Duration),
 	Failed,
-	Drop
+	Drop,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -100,7 +99,7 @@ enum Outcome {
 	Held,
 	Handoff,
 	Ack,
-	Error
+	Error,
 }
 
 impl Outcome {
@@ -111,7 +110,7 @@ impl Outcome {
 			Self::Held => "held",
 			Self::Handoff => "handoff",
 			Self::Ack => "ack",
-			Self::Error => "error"
+			Self::Error => "error",
 		}
 	}
 }
@@ -123,19 +122,19 @@ enum TurnError {
 	Balance,
 	SlowTools,
 	Refused(String),
-	Failed(String)
+	Failed(String),
 }
 
 enum Slow {
 	NoTime,
-	TimedOut
+	TimedOut,
 }
 
 impl Slow {
 	fn note(&self) -> &'static str {
 		match self {
 			Self::NoTime => NO_TIME_NOTE,
-			Self::TimedOut => SLOW_TOOL_NOTE
+			Self::TimedOut => SLOW_TOOL_NOTE,
 		}
 	}
 }
@@ -143,7 +142,7 @@ impl Slow {
 #[derive(Debug, Deserialize)]
 struct Budget {
 	#[serde(default)]
-	tokens: u64
+	tokens: u64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -162,7 +161,7 @@ struct Started {
 	#[serde(default)]
 	model: Option<String>,
 	#[serde(default)]
-	canary: bool
+	canary: bool,
 }
 
 struct Turn<'a> {
@@ -187,7 +186,7 @@ struct Turn<'a> {
 	last_request: Option<(Model, Value, Instant)>,
 	tool_started: Option<Instant>,
 	tool_time: Duration,
-	wake: Option<String>
+	wake: Option<String>,
 }
 
 fn ends_turn(error: &ToolError) -> bool {
@@ -216,9 +215,11 @@ fn draft_order(call: &Value, uncategorised: bool) -> u8 {
 			if uncategorised
 				&& is_set(&call["input"], "category")
 				&& moves_ticket(call) =>
-			0,
+		{
+			0
+		}
 		Some("reply") => 1,
-		_ => 2
+		_ => 2,
 	}
 }
 
@@ -229,12 +230,15 @@ fn send_order(call: &Value) -> u8 {
 	match call["name"].as_str() {
 		Some("update_ticket") if moves_ticket(call) => 0,
 		Some("request_files") => 1,
-		_ => 2
+		_ => 2,
 	}
 }
 
 fn files_bug(call: &Value) -> bool {
-	matches!(render::text(call, "name").as_str(), "file_issue" | "link_issue")
+	matches!(
+		render::text(call, "name").as_str(),
+		"file_issue" | "link_issue"
+	)
 }
 
 /// A reply written next to the filing call assumes it worked, so the call goes first.
@@ -254,12 +258,14 @@ fn not_filed(result: &Value) -> bool {
 			.is_ok_and(|issue| issue["state"] != "open")
 }
 
-fn hands_off(error: &ToolError) -> bool { error.is(409, "guardrail") }
+fn hands_off(error: &ToolError) -> bool {
+	error.is(409, "guardrail")
+}
 
 fn read_failure(failure: CallFailure) -> TurnError {
 	match failure {
 		CallFailure::Tool(error) if ends_turn(&error) => TurnError::Stale,
-		other => TurnError::Failed(other.to_string())
+		other => TurnError::Failed(other.to_string()),
 	}
 }
 
@@ -273,7 +279,7 @@ fn items<'a>(value: &'a Value, key: &str) -> &'a [Value] {
 fn list<'a>(value: &'a Value, key: &str) -> &'a [Value] {
 	match value {
 		Value::Array(items) => items.as_slice(),
-		other => items(other, key)
+		other => items(other, key),
 	}
 }
 
@@ -363,7 +369,7 @@ fn kb_picks(found: &Value) -> Vec<KbArticle> {
 			title: render::unwrap(&render::text(entry, "title")).to_owned(),
 			category: render::text(entry, "category"),
 			stale: entry.get("stale").and_then(Value::as_bool) == Some(true),
-			body
+			body,
 		});
 	}
 	picks
@@ -443,20 +449,20 @@ fn slice_text(value: &Value) -> String {
 				Value::String(text) => text.clone(),
 				other => match (
 					other.get("n").or_else(|| other.get("line")),
-					other.get("text")
+					other.get("text"),
 				) {
 					(Some(number), Some(Value::String(text))) => {
 						format!("{number}: {text}")
 					}
-					_ => other.to_string()
-				}
+					_ => other.to_string(),
+				},
 			})
 			.collect::<Vec<_>>()
 			.join("\n");
 	}
 	match value {
 		Value::String(text) => text.clone(),
-		other => other.to_string()
+		other => other.to_string(),
 	}
 }
 
@@ -496,7 +502,7 @@ fn tool_result(id: &str, content: &str, is_error: bool) -> Value {
 fn content_text(value: &Value) -> String {
 	match value {
 		Value::String(text) => text.clone(),
-		other => other.to_string()
+		other => other.to_string(),
 	}
 }
 
@@ -506,7 +512,7 @@ struct Lookup<'a> {
 	key_ref: &'a str,
 	deadline: Instant,
 	ticket_id: Uuid,
-	turn_id: Uuid
+	turn_id: Uuid,
 }
 
 impl Lookup<'_> {
@@ -514,7 +520,7 @@ impl Lookup<'_> {
 		self,
 		system: &str,
 		user: String,
-		max_tokens: u32
+		max_tokens: u32,
 	) -> Result<(String, u64), TurnError> {
 		let body = json!({
 			"model": Model::Haiku.id(),
@@ -532,14 +538,14 @@ impl Lookup<'_> {
 		{
 			Ok(message) => message,
 			Err(CallError::Balance) => return Err(TurnError::Balance),
-			Err(error) => return Err(TurnError::Failed(error.to_string()))
+			Err(error) => return Err(TurnError::Failed(error.to_string())),
 		};
 		self.agent
 			.report_usage(
 				Some(self.turn_id),
 				Model::Haiku,
 				&message.usage,
-				self.key_ref
+				self.key_ref,
 			)
 			.await;
 		let tokens = message.usage.prompt();
@@ -556,7 +562,7 @@ impl Lookup<'_> {
 
 	async fn slices(
 		self,
-		attachment_id: &str
+		attachment_id: &str,
 	) -> Result<Option<(String, Vec<RawSlice>)>, TurnError> {
 		let fetch = |range: Value| {
 			let mut arguments = json!({ "id": attachment_id, "turn_id": self.turn_id });
@@ -585,7 +591,7 @@ impl Lookup<'_> {
 			order: 0,
 			rank: 2,
 			label: head_label,
-			body: head_body
+			body: head_body,
 		}];
 		let total = head.get("total_lines").and_then(Value::as_u64);
 		if total.is_some_and(|total| total <= HEAD_LINES) {
@@ -597,7 +603,7 @@ impl Lookup<'_> {
 		if let (Some(total), Some(tail_from)) = (total, tail_from) {
 			ranges.push((
 				format!("lines {tail_from} to {total}"),
-				json!({ "from": tail_from, "to": total })
+				json!({ "from": tail_from, "to": total }),
 			));
 		}
 		let tail_label = ranges.first().map(|(label, _)| label.clone());
@@ -650,7 +656,7 @@ impl Lookup<'_> {
 							order: if is_tail { usize::MAX } else { raw.len() },
 							rank,
 							label: label.clone(),
-							body
+							body,
 						});
 						if is_tail {
 							tail = part;
@@ -705,7 +711,7 @@ impl Lookup<'_> {
 				json!({
 					"id": self.ticket_id,
 					"body": { "text": digest, "attachment_id": id }
-				})
+				}),
 			)
 			.await;
 		match screened {
@@ -729,15 +735,19 @@ impl Lookup<'_> {
 				tracing::info!(attachment = %id, "screening isn't answering, leaving out this log's digest");
 				Ok(tokens)
 			}
-			Err(failure) => Err(read_failure(failure))
+			Err(failure) => Err(read_failure(failure)),
 		}
 	}
 }
 
 impl Turn<'_> {
-	fn haiku(&self) -> bool { self.models.contains(&Model::Haiku) }
+	fn haiku(&self) -> bool {
+		self.models.contains(&Model::Haiku)
+	}
 
-	fn opus(&self) -> bool { self.models.contains(&Model::Opus) }
+	fn opus(&self) -> bool {
+		self.models.contains(&Model::Opus)
+	}
 
 	async fn model(&mut self, model: Model, body: &Value) -> Result<Message, TurnError> {
 		match self
@@ -754,7 +764,7 @@ impl Turn<'_> {
 						Some(self.turn_id),
 						model,
 						&message.usage,
-						&self.key_ref
+						&self.key_ref,
 					)
 					.await;
 				if let Some(served) = message.served_by(model) {
@@ -773,7 +783,7 @@ impl Turn<'_> {
 				Ok(message)
 			}
 			Err(CallError::Balance) => Err(TurnError::Balance),
-			Err(error) => Err(TurnError::Failed(error.to_string()))
+			Err(error) => Err(TurnError::Failed(error.to_string())),
 		}
 	}
 
@@ -783,7 +793,7 @@ impl Turn<'_> {
 			key_ref: &self.key_ref,
 			deadline: self.deadline,
 			ticket_id: self.ticket_id,
-			turn_id: self.turn_id
+			turn_id: self.turn_id,
 		}
 	}
 
@@ -796,7 +806,7 @@ impl Turn<'_> {
 		&mut self,
 		system: &str,
 		user: String,
-		max_tokens: u32
+		max_tokens: u32,
 	) -> Result<String, TurnError> {
 		let (text, tokens) = self.lookup().haiku(system, user, max_tokens).await?;
 		self.count_haiku(tokens);
@@ -814,7 +824,7 @@ impl Turn<'_> {
 	async fn optional(
 		&self,
 		tool: &str,
-		arguments: Value
+		arguments: Value,
 	) -> Result<Option<Value>, TurnError> {
 		match self.agent.backend.call(tool, arguments).await {
 			Ok(value) => Ok(Some(value)),
@@ -829,7 +839,7 @@ impl Turn<'_> {
 
 	async fn acknowledge(
 		&mut self,
-		ticket: &Value
+		ticket: &Value,
 	) -> Result<Option<Outcome>, TurnError> {
 		if !self.haiku()
 			|| render::text(ticket, "owner") != "agent"
@@ -863,7 +873,7 @@ impl Turn<'_> {
 		let new_whisper = items(ticket, "whispers").iter().any(|whisper| {
 			match (created(whisper), since) {
 				(Some(at), Some(since)) => at > since,
-				_ => true
+				_ => true,
 			}
 		});
 		if new_whisper {
@@ -887,7 +897,7 @@ impl Turn<'_> {
 	async fn pick_macro(
 		&mut self,
 		ticket: &Value,
-		history: Option<&Value>
+		history: Option<&Value>,
 	) -> Result<Option<Outcome>, TurnError> {
 		if !self.haiku()
 			|| render::text(ticket, "owner") != "agent"
@@ -950,7 +960,7 @@ impl Turn<'_> {
 			digests: &[],
 			articles: &[],
 			model: Model::Haiku,
-			opus_on: false
+			opus_on: false,
 		};
 		let user = format!("{}\n{catalog}", render::turn_message(&view));
 		let answer = self.haiku_text(MACRO, user, 64).await?;
@@ -991,7 +1001,7 @@ impl Turn<'_> {
 			.backend
 			.call(
 				"support_agent_reply",
-				json!({ "id": self.ticket_id, "body": body })
+				json!({ "id": self.ticket_id, "body": body }),
 			)
 			.await
 		{
@@ -1002,8 +1012,9 @@ impl Turn<'_> {
 				Ok(Some(self.outcome()))
 			}
 			Err(CallFailure::Tool(error)) if ends_turn(&error) => Err(TurnError::Stale),
-			Err(CallFailure::Tool(error)) if hands_off(&error) =>
-				Err(TurnError::HandedOff),
+			Err(CallFailure::Tool(error)) if hands_off(&error) => {
+				Err(TurnError::HandedOff)
+			}
 			Err(error) => {
 				tracing::warn!(%error, "the macro reply failed, handing the turn to Sonnet");
 				Ok(None)
@@ -1066,7 +1077,7 @@ impl Turn<'_> {
 				known(&id).map(|(text, raw)| Digest {
 					attachment_id: id,
 					text,
-					raw: pick_slices(&raw, budget)
+					raw: pick_slices(&raw, budget),
 				})
 			})
 			.collect())
@@ -1100,12 +1111,7 @@ impl Turn<'_> {
 				let waiting = is_set(ticket, "escalated_at")
 					|| is_set(ticket, "incident")
 					|| self.audit_only();
-				if waiting {
-					"low"
-				} else {
-					"medium"
-				}
-				.to_owned()
+				if waiting { "low" } else { "medium" }.to_owned()
 			}
 		}
 	}
@@ -1115,7 +1121,7 @@ impl Turn<'_> {
 		effort: &str,
 		system: &Value,
 		tools: &Value,
-		messages: &[Value]
+		messages: &[Value],
 	) -> Value {
 		let mut body = json!({
 			"model": model.id(),
@@ -1174,27 +1180,27 @@ impl Turn<'_> {
 			return (
 				"Opus is off right now (opus=\"off\"). Hand off to a person instead."
 					.to_owned(),
-				true
+				true,
 			);
 		}
 		if self.delivery.is_some() {
 			return (
 				"A reply already went out this turn, so the turn can't move to Opus now."
 					.to_owned(),
-				true
+				true,
 			);
 		}
 		*model = Model::Opus;
 		(
 			"Moved this turn to Opus. Carry on with the ticket.".to_owned(),
-			false
+			false,
 		)
 	}
 
 	async fn run_tool(
 		&mut self,
 		block: &Value,
-		model: &mut Model
+		model: &mut Model,
 	) -> Result<Value, TurnError> {
 		let id = render::text(block, "id");
 		let name = render::text(block, "name");
@@ -1226,57 +1232,60 @@ impl Turn<'_> {
 				project: text("mod"),
 				mc_version: input.get("mc_version").and_then(Value::as_str),
 				loader: input.get("loader").and_then(Value::as_str),
-				version: input.get("version").and_then(Value::as_str)
+				version: input.get("version").and_then(Value::as_str),
 			};
 			let work = async {
 				match name.as_str() {
-					"search_code" =>
+					"search_code" => {
 						repos
 							.search(
 								text("repo"),
 								text("q"),
-								input.get("path").and_then(Value::as_str)
+								input.get("path").and_then(Value::as_str),
 							)
-							.await,
+							.await
+					}
 					"find_files" => repos.find(text("repo"), text("name")).await,
-					"read_code" =>
+					"read_code" => {
 						repos
 							.read(
 								text("repo"),
 								text("path"),
 								input.get("from").and_then(Value::as_u64),
-								input.get("to").and_then(Value::as_u64)
+								input.get("to").and_then(Value::as_u64),
 							)
-							.await,
+							.await
+					}
 					"read_spark" => spark::read(&agent.http, text("url")).await,
 					"search_sentry" => agent.sentry.search(text("query")).await,
 					"read_sentry_issue" => agent.sentry.read(text("issue_id")).await,
 					"inspect_mod" => agent.mods.inspect(&jar()).await,
-					"read_mod_file" =>
+					"read_mod_file" => {
 						agent
 							.mods
 							.read(
 								&jar(),
 								text("path"),
-								input.get("from").and_then(Value::as_u64)
+								input.get("from").and_then(Value::as_u64),
 							)
-							.await,
-					_ => agent.mods.decompile(&jar(), text("class")).await
+							.await
+					}
+					_ => agent.mods.decompile(&jar(), text("class")).await,
 				}
 			};
 			let result = match self.timed(work).await {
 				Ok(result) => result,
-				Err(slow) => return Ok(tool_result(&id, slow.note(), true))
+				Err(slow) => return Ok(tool_result(&id, slow.note(), true)),
 			};
 			let source = match name.as_str() {
 				"search_code" | "find_files" | "read_code" => "github",
 				"read_spark" => "spark",
 				"search_sentry" | "read_sentry_issue" => "sentry",
-				_ => "mod"
+				_ => "mod",
 			};
 			return Ok(match result {
 				Ok(found) => tool_result(&id, &render::wrap(source, &found), false),
-				Err(error) => tool_result(&id, &render::wrap(source, &error), true)
+				Err(error) => tool_result(&id, &render::wrap(source, &error), true),
 			});
 		}
 		let Some(route) = tools::route(&name, &input, self.ticket_id, self.turn_id)
@@ -1286,7 +1295,7 @@ impl Turn<'_> {
 				&format!(
 					"There is no tool named {name}, or a required field is missing."
 				),
-				true
+				true,
 			));
 		};
 		if route.kind == Kind::Read && self.used_tokens >= self.budget_tokens {
@@ -1296,14 +1305,17 @@ impl Turn<'_> {
 			return Ok(tool_result(
 				&id,
 				"You already sent this turn's reply. Only one reply goes out per turn.",
-				true
+				true,
 			));
 		}
 		let agent = self.agent;
 		let called = if route.kind == Kind::Read {
-			match self.timed(agent.backend.call(route.tool, route.arguments)).await {
+			match self
+				.timed(agent.backend.call(route.tool, route.arguments))
+				.await
+			{
 				Ok(called) => called,
-				Err(slow) => return Ok(tool_result(&id, slow.note(), true))
+				Err(slow) => return Ok(tool_result(&id, slow.note(), true)),
 			}
 		} else {
 			agent.backend.call(route.tool, route.arguments).await
@@ -1327,14 +1339,16 @@ impl Turn<'_> {
 			Err(CallFailure::Missing(_)) => Ok(tool_result(
 				&id,
 				"This tool isn't available yet. Carry on without it.",
-				true
+				true,
 			)),
 			Err(CallFailure::Tool(error)) if ends_turn(&error) => Err(TurnError::Stale),
-			Err(CallFailure::Tool(error)) if hands_off(&error) =>
-				Err(TurnError::HandedOff),
+			Err(CallFailure::Tool(error)) if hands_off(&error) => {
+				Err(TurnError::HandedOff)
+			}
 			Err(CallFailure::Tool(error)) => Ok(tool_result(&id, &error.text, true)),
-			Err(error @ CallFailure::Connection(_)) =>
-				Err(TurnError::Failed(error.to_string())),
+			Err(error @ CallFailure::Connection(_)) => {
+				Err(TurnError::Failed(error.to_string()))
+			}
 		}
 	}
 
@@ -1345,7 +1359,7 @@ impl Turn<'_> {
 		incidents: Option<&Value>,
 		digests: &[Digest],
 		articles: &[KbArticle],
-		media: Vec<Value>
+		media: Vec<Value>,
 	) -> Result<Outcome, TurnError> {
 		let notes = render::text(ticket, "agent_notes");
 		let mut model = if self.opus() && opus_issue_open(&notes) {
@@ -1361,17 +1375,15 @@ impl Turn<'_> {
 			digests,
 			articles,
 			model,
-			opus_on: self.opus()
+			opus_on: self.opus(),
 		};
 		let persona = ticket.get("persona").and_then(Value::as_str);
-		let system = self
-			.agent
-			.system_blocks(
-				self.prompt_version,
-				persona,
-				self.link_approval_timeout_secs,
-				&latest_player_words(ticket)
-			);
+		let system = self.agent.system_blocks(
+			self.prompt_version,
+			persona,
+			self.link_approval_timeout_secs,
+			&latest_player_words(ticket),
+		);
 		let tools = self.agent.tools().await;
 		let text = render::turn_message(&view);
 		let content = if media.is_empty() {
@@ -1424,7 +1436,11 @@ impl Turn<'_> {
 			let mut results = Vec::with_capacity(calls.len() + 1);
 			for call in &calls {
 				if reply_waits && render::text(call, "name") == "reply" {
-					results.push(tool_result(&render::text(call, "id"), REPLY_WAITS, true));
+					results.push(tool_result(
+						&render::text(call, "id"),
+						REPLY_WAITS,
+						true,
+					));
 					continue;
 				}
 				let result = self.run_tool(call, &mut model).await?;
@@ -1435,15 +1451,15 @@ impl Turn<'_> {
 				results.push(json!({ "type": "text", "text": BUDGET_NOTE }));
 				budget_noted = true;
 			}
-			let wrapped_up = self.delivery.is_some()
-				&& self.notes_written
-				&& calls.iter().all(|call| {
-					matches!(
-						render::text(call, "name").as_str(),
-						"reply" | "update_ticket" | "add_note"
-					)
-				})
-				&& results.iter().all(|result| !is_set(result, "is_error"));
+			let wrapped_up =
+				self.delivery.is_some()
+					&& self.notes_written
+					&& calls.iter().all(|call| {
+						matches!(
+							render::text(call, "name").as_str(),
+							"reply" | "update_ticket" | "add_note"
+						)
+					}) && results.iter().all(|result| !is_set(result, "is_error"));
 			messages.push(json!({ "role": "user", "content": results }));
 			if self.handed || wrapped_up {
 				break;
@@ -1455,13 +1471,15 @@ impl Turn<'_> {
 	async fn attempt(&mut self) -> Result<Outcome, TurnError> {
 		let (ticket, history, incidents) = join3(
 			Box::pin(
-				self.read("get_support_agent_ticket", json!({ "id": self.ticket_id }))
+				self.read("get_support_agent_ticket", json!({ "id": self.ticket_id })),
 			),
 			Box::pin(self.optional(
 				"support_agent_contact_history",
-				json!({ "ticket_id": self.ticket_id })
+				json!({ "ticket_id": self.ticket_id }),
 			)),
-			Box::pin(self.optional("support_agent_incidents", json!({ "status": "active" })))
+			Box::pin(
+				self.optional("support_agent_incidents", json!({ "status": "active" })),
+			),
 		)
 		.await;
 		let mut ticket = ticket?;
@@ -1483,7 +1501,7 @@ impl Turn<'_> {
 		} else {
 			agent.media_seen.lock().map_or_else(
 				|_| Vec::new(),
-				|seen| media::wanted(&ticket, |id| seen.contains(id))
+				|seen| media::wanted(&ticket, |id| seen.contains(id)),
 			)
 		};
 		let new_media = !wanted.is_empty() && agent.backend.has_tool(media::TOOL).await;
@@ -1513,9 +1531,9 @@ impl Turn<'_> {
 					turn_id,
 					wanted,
 					allowance,
-					ends_turn
-				)
-			)
+					ends_turn,
+				),
+			),
 		)
 		.await;
 		let digests = digests?;
@@ -1534,7 +1552,7 @@ impl Turn<'_> {
 				incidents.as_ref(),
 				&digests,
 				&articles,
-				loaded.blocks
+				loaded.blocks,
 			)
 			.await?;
 		// Only after a finished turn, so a failed or stale one shows the media again.
@@ -1558,7 +1576,7 @@ impl Turn<'_> {
 					"id": self.ticket_id,
 					"turn_id": self.turn_id,
 					"body": { "key_ref": self.key_ref }
-				})
+				}),
 			)
 			.await;
 		match result {
@@ -1574,9 +1592,10 @@ impl Turn<'_> {
 				self.key_ref = key_ref;
 				Ok(())
 			}
-			Err(CallFailure::Tool(error)) if error.is(503, "agent_paused") =>
-				Err(TurnError::HandedOff),
-			Err(failure) => Err(read_failure(failure))
+			Err(CallFailure::Tool(error)) if error.is(503, "agent_paused") => {
+				Err(TurnError::HandedOff)
+			}
+			Err(failure) => Err(read_failure(failure)),
 		}
 	}
 
@@ -1586,12 +1605,12 @@ impl Turn<'_> {
 				self.switch_key().await?;
 				match self.attempt().await {
 					Err(TurnError::Balance) => Err(TurnError::Failed(
-						"the next key ran out of credit too".to_owned()
+						"the next key ran out of credit too".to_owned(),
 					)),
-					other => other
+					other => other,
 				}
 			}
-			other => other
+			other => other,
 		}
 	}
 
@@ -1604,7 +1623,7 @@ impl Turn<'_> {
 				json!({
 					"id": self.ticket_id,
 					"body": { "turn_id": self.turn_id, "reason": REFUSED, "summary": reason }
-				})
+				}),
 			)
 			.await;
 		match handed {
@@ -1643,7 +1662,7 @@ impl Turn<'_> {
 			.backend
 			.call(
 				"end_support_agent_turn",
-				json!({ "id": self.ticket_id, "turn_id": self.turn_id, "body": body })
+				json!({ "id": self.ticket_id, "turn_id": self.turn_id, "body": body }),
 			)
 			.await;
 		match ended {
@@ -1694,7 +1713,7 @@ fn start_failure(failure: CallFailure) -> Disposition {
 pub async fn run(
 	agent: Arc<Agent>,
 	ticket_id: Uuid,
-	wake: Option<String>
+	wake: Option<String>,
 ) -> Disposition {
 	agent.keepalive.forget(ticket_id);
 	let started = match agent
@@ -1719,9 +1738,10 @@ pub async fn run(
 	};
 	let key_ref = match started.key_ref {
 		Some(key_ref) => key_ref,
-		None if agent.config.keys.len() == 1 =>
-			agent.config.keys.keys().next().cloned().unwrap_or_default(),
-		None => String::new()
+		None if agent.config.keys.len() == 1 => {
+			agent.config.keys.keys().next().cloned().unwrap_or_default()
+		}
+		None => String::new(),
 	};
 	let models: Vec<Model> = started
 		.models
@@ -1773,7 +1793,7 @@ pub async fn run(
 		last_request: None,
 		tool_started: None,
 		tool_time: Duration::ZERO,
-		wake
+		wake,
 	};
 	tracing::info!(
 		ticket = %ticket_id,
@@ -1793,7 +1813,7 @@ pub async fn run(
 		match timeout_at(turn.deadline, turn.body()).await {
 			Ok(result) => result,
 			Err(_) if turn.slow_tools() => Err(TurnError::SlowTools),
-			Err(_) => Err(TurnError::Failed("the turn ran over its time".to_owned()))
+			Err(_) => Err(TurnError::Failed("the turn ran over its time".to_owned())),
 		}
 	} else {
 		Err(TurnError::Failed(format!(
@@ -1840,7 +1860,7 @@ pub async fn run(
 			turn.end(turn.outcome()).await;
 			Disposition::Done
 		}
-		Err(TurnError::Refused(reason)) =>
+		Err(TurnError::Refused(reason)) => {
 			if turn.hand_off_refusal(&reason).await {
 				tracing::info!(ticket = %ticket_id, %reason, "handed the ticket to a person after a refusal");
 				turn.end(Outcome::Handoff).await;
@@ -1848,7 +1868,8 @@ pub async fn run(
 			} else {
 				turn.end(Outcome::Error).await;
 				Disposition::Failed
-			},
+			}
+		}
 		Err(TurnError::Failed(reason)) => {
 			tracing::warn!(ticket = %ticket_id, %reason, "the turn failed");
 			turn.end(Outcome::Error).await;
@@ -1904,16 +1925,14 @@ mod tests {
 			json!({ "name": "reply", "input": {} }),
 			json!({ "name": "update_ticket", "input": { "agent_notes": "x" } }),
 			json!({ "name": "request_files", "input": {} }),
-			json!({ "name": "update_ticket", "input": { "category": "crash" } })
+			json!({ "name": "update_ticket", "input": { "category": "crash" } }),
 		];
 		calls.sort_by_key(send_order);
 		let names: Vec<_> = calls.iter().map(|call| &call["name"]).collect();
-		assert_eq!(names, [
-			"update_ticket",
-			"request_files",
-			"reply",
-			"update_ticket"
-		]);
+		assert_eq!(
+			names,
+			["update_ticket", "request_files", "reply", "update_ticket"]
+		);
 		let resolves = json!({ "name": "update_ticket", "input": { "category": "bug", "status": "resolved" } });
 		assert_eq!(send_order(&resolves), 2);
 		let moves = json!({ "name": "update_ticket", "input": { "project_ids": ["x"] } });
