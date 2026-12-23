@@ -497,7 +497,7 @@ pub fn compare(
 					));
 				}
 				(Some(_), None) if old.is_some_and(replied) => {
-					baseline_ungraded.push(result.id.clone())
+					baseline_ungraded.push(result.id.clone());
 				}
 				_ => {}
 			}

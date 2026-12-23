@@ -193,7 +193,7 @@ fn parse(args: &[String]) -> Result<Options, String> {
 					Some(agent::prompt_version(Some(&value)).map_err(|_| held())?);
 			}
 			"--concurrency" => {
-				options.concurrency = parse_number::<usize>(flag, &value)?.max(1)
+				options.concurrency = parse_number::<usize>(flag, &value)?.max(1);
 			}
 			"--library" => options.library = Some(value.into()),
 			"--regression-set" => options.regression_set = Some(value),

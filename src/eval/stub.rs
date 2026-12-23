@@ -632,7 +632,7 @@ impl ReplayStub {
 		let record = live.records.entry(ticket).or_default();
 		match name {
 			"support_agent_note" => {
-				record.notes.push(text(body, "content").unwrap_or_default())
+				record.notes.push(text(body, "content").unwrap_or_default());
 			}
 			"support_agent_requests" => record.requests.extend(
 				body.get("kinds")
@@ -643,7 +643,7 @@ impl ReplayStub {
 					.map(str::to_owned),
 			),
 			"support_agent_add_release_watch" => {
-				record.release_watches.push(body.clone())
+				record.release_watches.push(body.clone());
 			}
 			"support_agent_join_incident" => record
 				.incidents
