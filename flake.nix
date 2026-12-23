@@ -52,7 +52,7 @@
                         SSL_CERT_FILE = "${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt";
                         postInstall = ''
                             wrapProgram $out/bin/support-agent \
-                                --prefix PATH : ${lib.makeBinPath [ pkgs.ffmpeg-headless ]}
+                                --prefix PATH : ${lib.makeBinPath [ pkgs.ffmpeg-headless pkgs.gitMinimal ]}
                         '';
                         meta.mainProgram = "support-agent";
                     }
