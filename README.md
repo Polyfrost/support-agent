@@ -126,7 +126,7 @@ The dataset has one ticket per line:
 
 ## Mod jars
 
-`inspect_mod`, `read_mod_file` and `decompile_class` read a third-party mod's jar, picked by Modrinth project and optional Minecraft version, loader and mod version, or by a direct `cdn.modrinth.com` or GitHub release link. Jars are at most 60 MB, are only unzipped and read (never loaded or run), and are deleted 14 days after their last use. Player-uploaded jars aren't supported: the backend gives the agent attachment text only.
+`inspect_mod`, `read_mod_file` and `decompile_class` read a third-party mod's jar, picked by Modrinth project and optional Minecraft version, loader and mod version, or by a direct `cdn.modrinth.com` or GitHub release link. Jars are at most 60 MB, are only unzipped and read (never loaded or run), and are deleted 14 days after their last use. Player-uploaded jars aren't supported: the backend gives the agent attachment text only. The answer names the mod's GitHub repo when the jar's metadata or its Modrinth page links one, so the agent can read the real source first.
 
 ## Stopping
 

@@ -336,9 +336,10 @@ pub fn definitions() -> Value {
 			"Download a third-party mod's jar and list what's inside: its metadata \
 			 file, entrypoints, mixin configs with their mixin classes, bundled jars \
 			 and its biggest packages. Use it to check a crash or conflict against the \
-			 mod's real code when its source isn't on GitHub, or the source may not \
-			 match the version the player runs. Then use read_mod_file and \
-			 decompile_class with the same mod fields.",
+			 mod's real code. The answer names the mod's public \
+			 GitHub repo when it has one: read that with search_code, find_files and \
+			 read_code first. Otherwise use read_mod_file and decompile_class with the \
+			 same mod fields.",
 			object(&jar_fields(&json!({})), &["mod"])
 		),
 		tool(
@@ -356,7 +357,9 @@ pub fn definitions() -> Value {
 		tool(
 			"decompile_class",
 			"Decompile one class from a mod's jar, such as a mixin from inspect_mod, to \
-			 read what it really does. At most 600 lines.",
+			 read what it really does. At most 600 lines, which uses up a lot of the \
+			 reading budget. Only for a mod with no public source on GitHub, or when \
+			 the repo doesn't have the player's version.",
 			object(
 				&jar_fields(&json!({
 					"class": {"type": "string", "description": "The class name, such as com.example.mixin.FooMixin."}
