@@ -14,7 +14,7 @@ use crate::{
 	anthropic::Model,
 	backend::{CallFailure, Stub, ToolError},
 	eval::{dataset::Case, guard::Guardrails},
-	tools::BACKEND_TOOLS,
+	tools::{BACKEND_TOOLS, PROGRESS},
 };
 
 const NOT_OFFERED: [&str; 6] = [
@@ -769,7 +769,7 @@ impl Stub for ReplayStub {
 	}
 
 	fn call(&self, name: &str, arguments: Value) -> Result<Value, CallFailure> {
-		if name != "support_agent_usage" {
+		if !matches!(name, "support_agent_usage" | PROGRESS) {
 			self.note_tool(name, &arguments);
 		}
 		let ticket = id_of(&arguments, "id");
@@ -785,6 +785,7 @@ impl Stub for ReplayStub {
 				self.usage(&arguments);
 				Ok(json!({}))
 			}
+			PROGRESS => Ok(json!({})),
 			"support_agent_key_empty" => {
 				Err(failure(503, "agent_paused", "Every key is out of credit"))
 			}

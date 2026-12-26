@@ -4,7 +4,10 @@ use chrono::{DateTime, FixedOffset};
 use futures::future::{join_all, join3};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use tokio::time::{Instant, timeout, timeout_at};
+use tokio::{
+	sync::mpsc,
+	time::{Instant, timeout, timeout_at},
+};
 use uuid::Uuid;
 
 use crate::{
@@ -15,11 +18,13 @@ use crate::{
 	mods::Source,
 	render::{self, Digest, KbArticle, RawSlice, TurnView},
 	spark,
-	tools::{self, Kind, USE_OPUS},
+	tools::{self, Kind, PROGRESS, USE_OPUS},
 };
 
 const TURN_LIMIT: Duration = Duration::from_secs(285);
 const TOOL_LIMIT: Duration = Duration::from_secs(90);
+const PROGRESS_LIMIT: Duration = Duration::from_secs(5);
+const PROGRESS_QUEUE: usize = 16;
 const REPLY_RESERVE: Duration = Duration::from_secs(60);
 const MIN_TOOL_TIME: Duration = Duration::from_secs(5);
 const NO_TIME_NOTE: &str =
@@ -204,6 +209,15 @@ struct Turn<'a> {
 	tool_started: Option<Instant>,
 	tool_time: Duration,
 	wake: Option<String>,
+	progress: mpsc::Sender<Value>,
+}
+
+/// Sends the steps one at a time, away from the turn, so a slow backend only
+/// costs steps.
+async fn send_progress(agent: Arc<Agent>, mut steps: mpsc::Receiver<Value>) {
+	while let Some(step) = steps.recv().await {
+		let _ = timeout(PROGRESS_LIMIT, agent.backend.send_once(PROGRESS, step)).await;
+	}
 }
 
 fn ends_turn(error: &ToolError) -> bool {
@@ -1158,7 +1172,7 @@ impl Turn<'_> {
 		let mut body = json!({
 			"model": model.id(),
 			"max_tokens": MAIN_MAX_TOKENS,
-			"thinking": { "type": "adaptive" },
+			"thinking": { "type": "adaptive", "display": "summarized" },
 			"output_config": { "effort": effort },
 			"cache_control": { "type": "ephemeral" },
 			"system": system,
@@ -1186,6 +1200,15 @@ impl Turn<'_> {
 		self.tool_started = None;
 		self.tool_time += started.elapsed();
 		done.map_err(|_| Slow::TimedOut)
+	}
+
+	fn progress(&self, kind: &str, text: &str) {
+		if !text.trim().is_empty() {
+			let _ = self.progress.try_send(json!({
+				"id": self.ticket_id,
+				"body": { "turn_id": self.turn_id, "kind": kind, "text": text }
+			}));
+		}
 	}
 
 	fn audit_only(&self) -> bool {
@@ -1238,6 +1261,7 @@ impl Turn<'_> {
 		let name = render::text(block, "name");
 		let input = block.get("input").cloned().unwrap_or_else(|| json!({}));
 		if name == USE_OPUS {
+			self.progress("tool", &tools::label(&name, &input));
 			let (text, error) = self.use_opus(model);
 			return Ok(tool_result(&id, &text, error));
 		}
@@ -1256,6 +1280,7 @@ impl Turn<'_> {
 			if self.used_tokens >= self.budget_tokens {
 				return Ok(tool_result(&id, BUDGET_NOTE, true));
 			}
+			self.progress("tool", &tools::label(&name, &input));
 			let agent = self.agent;
 			let text =
 				|key: &str| input.get(key).and_then(Value::as_str).unwrap_or_default();
@@ -1340,6 +1365,7 @@ impl Turn<'_> {
 				true,
 			));
 		}
+		self.progress("tool", &tools::label(&name, &input));
 		let agent = self.agent;
 		let called = if route.kind == Kind::Read {
 			match self
@@ -1439,6 +1465,12 @@ impl Turn<'_> {
 			let body = Self::request(model, &effort, &system, &tools, &messages);
 			let started = Instant::now();
 			let message = self.model(model, &body).await?;
+			for block in &message.content {
+				let kind = render::text(block, "type");
+				if matches!(kind.as_str(), "thinking" | "text") {
+					self.progress(&kind, &render::text(block, &kind));
+				}
+			}
 			self.last_request = Some((model, body, started));
 			if self.delivery.is_none() {
 				self.ran_model = model;
@@ -1808,6 +1840,8 @@ pub async fn run(
 			}
 		});
 	let prompt_version = agent::prompt_version(started.prompt_version.as_deref());
+	let (progress, steps) = mpsc::channel(PROGRESS_QUEUE);
+	tokio::spawn(send_progress(agent.clone(), steps));
 	let mut turn = Turn {
 		agent: &agent,
 		ticket_id,
@@ -1830,6 +1864,7 @@ pub async fn run(
 		tool_started: None,
 		tool_time: Duration::ZERO,
 		wake,
+		progress,
 	};
 	tracing::info!(
 		ticket = %ticket_id,
@@ -1959,8 +1994,8 @@ mod tests {
 	use uuid::Uuid;
 
 	use super::{
-		AI_NOTE, LAST_STEP_NOTE, draft_order, file_before_reply, not_filed, run,
-		send_order, tool_result, without_ai_note,
+		AI_NOTE, LAST_STEP_NOTE, PROGRESS, PROGRESS_QUEUE, draft_order,
+		file_before_reply, not_filed, run, send_order, tool_result, without_ai_note,
 	};
 	use crate::agent::Agent;
 	use crate::anthropic::{Anthropic, CallError, FakeModel, Message, Usage};
@@ -1971,6 +2006,7 @@ mod tests {
 		tools: HashSet<String>,
 		budget: u64,
 		outcomes: Mutex<Vec<Value>>,
+		steps: Mutex<Vec<Value>>,
 	}
 
 	impl Stub for WhisperTicket {
@@ -1995,6 +2031,10 @@ mod tests {
 					json!({ "key_ref": "test", "models": ["sonnet"] })
 				}
 				"support_agent_reply" => json!({ "delivery": "sent" }),
+				PROGRESS => {
+					self.steps.lock().unwrap().push(arguments["body"].clone());
+					json!({})
+				}
 				"end_support_agent_turn" => {
 					self.outcomes
 						.lock()
@@ -2057,8 +2097,9 @@ mod tests {
 		answers: bool,
 		budget: u64,
 		key_empty_on: Option<u32>,
-	) -> (u32, Vec<Value>) {
-		let tools: HashSet<String> = [
+		progress: bool,
+	) -> (u32, Vec<Value>, Vec<Value>) {
+		let mut tools: HashSet<String> = [
 			"start_support_agent_turn",
 			"get_support_agent_ticket",
 			"support_agent_usage",
@@ -2069,10 +2110,14 @@ mod tests {
 		]
 		.map(str::to_owned)
 		.into();
+		if progress {
+			tools.insert(PROGRESS.to_owned());
+		}
 		let ticket = Arc::new(WhisperTicket {
 			tools,
 			budget,
 			outcomes: Mutex::default(),
+			steps: Mutex::default(),
 		});
 		let model = Arc::new(KeepsReading {
 			answers,
@@ -2089,18 +2134,23 @@ mod tests {
 			Uuid::now_v7(),
 		);
 		run(Arc::new(agent), Uuid::now_v7(), None).await;
+		for _ in 0..PROGRESS_QUEUE {
+			tokio::task::yield_now().await;
+		}
+		let steps = ticket.steps.lock().unwrap().clone();
 		let outcomes = ticket.outcomes.lock().unwrap().clone();
 		let calls = *model.calls.lock().unwrap();
-		(calls, outcomes)
+		(calls, outcomes, steps)
 	}
 
 	#[tokio::test]
 	async fn a_whisper_turn_over_budget_is_told_to_reply_before_it_stops() {
-		let (calls, outcomes) = whisper_turn(true, 1, None).await;
+		let (calls, outcomes, steps) = whisper_turn(true, 1, None, false).await;
 		assert_eq!((calls, outcomes), (3, vec![json!("replied")]));
-		let (calls, outcomes) = whisper_turn(true, 0, None).await;
+		assert!(steps.is_empty());
+		let (calls, outcomes, _) = whisper_turn(true, 0, None, false).await;
 		assert_eq!((calls, outcomes), (2, vec![json!("replied")]));
-		let (calls, outcomes) = whisper_turn(false, 1, None).await;
+		let (calls, outcomes, _) = whisper_turn(false, 1, None, false).await;
 		assert_eq!(calls, 3);
 		assert_ne!(outcomes, [json!("replied")]);
 	}
@@ -2108,9 +2158,32 @@ mod tests {
 	#[tokio::test]
 	async fn a_key_running_dry_over_budget_still_leaves_room_to_reply() {
 		for (empty_on, expected) in [(2, 4), (3, 5)] {
-			let (calls, outcomes) = whisper_turn(true, 1, Some(empty_on)).await;
+			let (calls, outcomes, _) = whisper_turn(true, 1, Some(empty_on), false).await;
 			assert_eq!((calls, outcomes), (expected, vec![json!("replied")]));
 		}
+	}
+
+	#[tokio::test]
+	async fn staff_see_the_thinking_and_the_tools_in_order() {
+		let (_, outcomes, steps) = whisper_turn(true, 15, None, true).await;
+		assert_eq!(outcomes, [json!("replied")]);
+		let seen: Vec<_> = steps
+			.iter()
+			.map(|step| {
+				(
+					step["kind"].as_str().unwrap(),
+					step["text"].as_str().unwrap(),
+				)
+			})
+			.collect();
+		assert_eq!(
+			seen[..2],
+			[
+				("thinking", "Checking the crash"),
+				("tool", "Searching the Knowledgebase: crash"),
+			]
+		);
+		assert_eq!(seen.last(), Some(&("tool", "Sending the reply")));
 	}
 
 	#[test]
