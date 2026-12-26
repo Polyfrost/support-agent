@@ -426,12 +426,13 @@ pub fn definitions() -> Value {
 		),
 		tool(
 			"update_ticket",
-			"Change the ticket's fields: your notes (agent_notes), category, projects, \
-			 tags, language, priority (raise only), status and resolution, or a snooze. \
-			 Send only the fields you change.",
+			"Change the ticket's fields: your notes (agent_notes), subject, category, \
+			 projects, tags, language, priority (raise only), status and resolution, or \
+			 a snooze. Send only the fields you change.",
 			object(
 				&json!({
 					"agent_notes": {"type": "string", "description": "Your notes, at most 40 lines, in English. Replaces the old notes."},
+					"subject": {"type": "string", "maxLength": 60, "description": "A new ticket title, only when <subject> doesn't say what the problem is. English, one line, no player names."},
 					"category": {"type": "string", "description": "crash, bug, performance, how_to, cosmetics_store, account, feature_request, partnership, appeal or other."},
 					"project_ids": {"type": "array", "items": {"type": "string"}},
 					"tags": {"type": "array", "items": {"type": "string"}},
@@ -729,6 +730,7 @@ pub fn route(name: &str, input: &Value, ticket_id: Uuid, turn_id: Uuid) -> Optio
 				input,
 				&[
 					"agent_notes",
+					"subject",
 					"category",
 					"project_ids",
 					"tags",
