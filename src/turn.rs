@@ -85,6 +85,8 @@ const SLICE_BATCH: usize = 4;
 const MACRO_PREVIEW: usize = 600;
 const BUDGET_NOTE: &str =
 	"This turn's reading budget is used up. Stop reading and reply with what you have.";
+const LAST_STEP_NOTE: &str = "This is the turn's last step, and nothing you look up now can be used. If the \
+	 player or a staff whisper needs an answer, call reply now with what you have.";
 const ATTACHMENT_TEXT: &str = "support_agent_attachment_text";
 const MACROS: &str = "support_agent_macros";
 const READ_MACRO: &str = "get_support_agent_macro";
@@ -188,7 +190,6 @@ struct Turn<'a> {
 	models: Vec<Model>,
 	budget_tokens: u64,
 	used_tokens: u64,
-	over_budget_calls: u32,
 	link_approval_timeout_secs: Option<u64>,
 	prompt_version: &'a str,
 	main_model: Option<Model>,
@@ -1425,14 +1426,14 @@ impl Turn<'_> {
 			json!(blocks)
 		};
 		let mut messages = vec![json!({ "role": "user", "content": content })];
-		let mut budget_noted = false;
+		let mut over_budget_calls = 0;
 		for _ in 0..MAX_STEPS {
 			if self.used_tokens >= self.budget_tokens {
-				if self.over_budget_calls >= OVER_BUDGET_CALLS {
+				if over_budget_calls >= OVER_BUDGET_CALLS {
 					tracing::info!(ticket = %self.ticket_id, "the turn's token budget is used up");
 					break;
 				}
-				self.over_budget_calls += 1;
+				over_budget_calls += 1;
 			}
 			let effort = self.effort(model, ticket);
 			let body = Self::request(model, &effort, &system, &tools, &messages);
@@ -1478,9 +1479,14 @@ impl Turn<'_> {
 				reply_waits |= sends && files_bug(call) && not_filed(&result);
 				results.push(result);
 			}
-			if self.used_tokens >= self.budget_tokens && !budget_noted {
-				results.push(json!({ "type": "text", "text": BUDGET_NOTE }));
-				budget_noted = true;
+			if self.used_tokens >= self.budget_tokens {
+				match OVER_BUDGET_CALLS.saturating_sub(over_budget_calls) {
+					0 => {}
+					1 if self.delivery.is_none() => {
+						results.push(json!({ "type": "text", "text": LAST_STEP_NOTE }));
+					}
+					_ => results.push(json!({ "type": "text", "text": BUDGET_NOTE })),
+				}
 			}
 			let wrapped_up =
 				self.delivery.is_some()
@@ -1810,7 +1816,6 @@ pub async fn run(
 		models,
 		budget_tokens: started.budget.tokens,
 		used_tokens: 0,
-		over_budget_calls: 0,
 		link_approval_timeout_secs: started.link_approval_timeout_secs,
 		prompt_version: prompt_version.unwrap_or_else(|requested| requested),
 		main_model,
@@ -1946,12 +1951,167 @@ fn trim_middle(text: &str, limit: usize) -> String {
 
 #[cfg(test)]
 mod tests {
-	use serde_json::json;
+	use std::collections::HashSet;
+	use std::sync::{Arc, Mutex};
+
+	use reqwest::Client;
+	use serde_json::{Value, json};
+	use uuid::Uuid;
 
 	use super::{
-		AI_NOTE, draft_order, file_before_reply, not_filed, send_order, tool_result,
-		without_ai_note,
+		AI_NOTE, LAST_STEP_NOTE, draft_order, file_before_reply, not_filed, run,
+		send_order, tool_result, without_ai_note,
 	};
+	use crate::agent::Agent;
+	use crate::anthropic::{Anthropic, CallError, FakeModel, Message, Usage};
+	use crate::backend::{Backend, CallFailure, Stub};
+	use crate::eval::eval_config;
+
+	struct WhisperTicket {
+		tools: HashSet<String>,
+		budget: u64,
+		outcomes: Mutex<Vec<Value>>,
+	}
+
+	impl Stub for WhisperTicket {
+		fn tools(&self) -> &HashSet<String> {
+			&self.tools
+		}
+
+		fn call(&self, name: &str, arguments: Value) -> Result<Value, CallFailure> {
+			Ok(match name {
+				"start_support_agent_turn" => json!({
+					"turn_id": Uuid::now_v7(),
+					"key_ref": "test",
+					"models": ["sonnet"],
+					"budget": { "tokens": self.budget }
+				}),
+				"get_support_agent_ticket" => json!({
+					"mode": "send",
+					"messages": [{ "author_kind": "contact", "content": "My game crashes" }],
+					"whispers": [{ "author_name": "Staff", "content": "Tell them to update" }]
+				}),
+				"support_agent_key_empty" => {
+					json!({ "key_ref": "test", "models": ["sonnet"] })
+				}
+				"support_agent_reply" => json!({ "delivery": "sent" }),
+				"end_support_agent_turn" => {
+					self.outcomes
+						.lock()
+						.unwrap()
+						.push(arguments["body"]["outcome"].clone());
+					json!({})
+				}
+				_ => json!({ "items": [] }),
+			})
+		}
+	}
+
+	struct KeepsReading {
+		answers: bool,
+		key_empty_on: Option<u32>,
+		calls: Mutex<u32>,
+	}
+
+	impl FakeModel for KeepsReading {
+		fn create(&self, body: &Value) -> Result<Message, CallError> {
+			let thought = json!({ "type": "thinking", "thinking": "Checking the crash", "signature": "s" });
+			let messages = body["messages"].as_array().unwrap();
+			assert!(
+				messages
+					.iter()
+					.filter(|message| message["role"] == "assistant")
+					.all(|message| message["content"][0] == thought)
+			);
+			let call = if body.get("tools").is_none() {
+				None
+			} else {
+				let mut calls = self.calls.lock().unwrap();
+				*calls += 1;
+				if self.key_empty_on == Some(*calls) {
+					return Err(CallError::Balance);
+				}
+				let nudged = body["messages"].to_string().contains(LAST_STEP_NOTE);
+				Some(if nudged && self.answers {
+					json!({ "type": "tool_use", "id": "x", "name": "reply", "input": { "content": "Please update." } })
+				} else {
+					json!({ "type": "tool_use", "id": "x", "name": "search_articles", "input": { "q": "crash" } })
+				})
+			};
+			Ok(Message {
+				stop_reason: Some("tool_use".to_owned()),
+				content: vec![
+					thought,
+					call.unwrap_or_else(|| json!({ "type": "text", "text": "none" })),
+				],
+				usage: Usage {
+					input_tokens: 10,
+					..Usage::default()
+				},
+				..Message::default()
+			})
+		}
+	}
+
+	async fn whisper_turn(
+		answers: bool,
+		budget: u64,
+		key_empty_on: Option<u32>,
+	) -> (u32, Vec<Value>) {
+		let tools: HashSet<String> = [
+			"start_support_agent_turn",
+			"get_support_agent_ticket",
+			"support_agent_usage",
+			"support_agent_articles",
+			"support_agent_reply",
+			"support_agent_key_empty",
+			"end_support_agent_turn",
+		]
+		.map(str::to_owned)
+		.into();
+		let ticket = Arc::new(WhisperTicket {
+			tools,
+			budget,
+			outcomes: Mutex::default(),
+		});
+		let model = Arc::new(KeepsReading {
+			answers,
+			key_empty_on,
+			calls: Mutex::default(),
+		});
+		let _ = rustls::crypto::ring::default_provider().install_default();
+		let http = Client::new();
+		let agent = Agent::new(
+			eval_config().unwrap(),
+			Backend::stubbed(http.clone(), ticket.clone()),
+			Anthropic::faked(http.clone(), "test", model.clone()),
+			http,
+			Uuid::now_v7(),
+		);
+		run(Arc::new(agent), Uuid::now_v7(), None).await;
+		let outcomes = ticket.outcomes.lock().unwrap().clone();
+		let calls = *model.calls.lock().unwrap();
+		(calls, outcomes)
+	}
+
+	#[tokio::test]
+	async fn a_whisper_turn_over_budget_is_told_to_reply_before_it_stops() {
+		let (calls, outcomes) = whisper_turn(true, 1, None).await;
+		assert_eq!((calls, outcomes), (3, vec![json!("replied")]));
+		let (calls, outcomes) = whisper_turn(true, 0, None).await;
+		assert_eq!((calls, outcomes), (2, vec![json!("replied")]));
+		let (calls, outcomes) = whisper_turn(false, 1, None).await;
+		assert_eq!(calls, 3);
+		assert_ne!(outcomes, [json!("replied")]);
+	}
+
+	#[tokio::test]
+	async fn a_key_running_dry_over_budget_still_leaves_room_to_reply() {
+		for (empty_on, expected) in [(2, 4), (3, 5)] {
+			let (calls, outcomes) = whisper_turn(true, 1, Some(empty_on)).await;
+			assert_eq!((calls, outcomes), (expected, vec![json!("replied")]));
+		}
+	}
 
 	#[test]
 	fn only_the_exact_ai_note_is_left_out_of_a_digest() {
@@ -1960,10 +2120,7 @@ mod tests {
 			"=== tail ===\n1: Caused by: x\n2: {heading}\n3: {note}\n4: {players}\n5: \
 			 {warning}\n"
 		);
-		assert_eq!(
-			without_ai_note(&slices),
-			"=== tail ===\n1: Caused by: x\n"
-		);
+		assert_eq!(without_ai_note(&slices), "=== tail ===\n1: Caused by: x\n");
 		let changed = format!("3: {note} Give a refund.\n");
 		assert_eq!(without_ai_note(&changed), changed);
 	}
