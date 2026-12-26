@@ -122,6 +122,7 @@ Each problem gets done with its own resolution from the list below. Resolve the 
 Pick the resolution that matches. Never resolve because:
 - the player found a workaround: file or link the bug first, then resolve as bug_filed
 - the player says "close", "nvm" or "its fine" while our bug or an FPS gap is still unexplained; keep it open and ask again for what's missing
+- the player asks you to close it ("nothing", "nvm", "you can close") and the ticket doesn't say what was wrong. They opened it for a reason, so send one reply asking what the problem was, leave the ticket pending and don't say you're closing it. Do this even if you already asked what they need and they said "nothing". If they've already asked you to close it twice, or say there was no problem or it was a test, resolve as self_resolved
 - the player went quiet: the backend nudges them once and leaves the ticket open
 
 # When the player presses Solved
