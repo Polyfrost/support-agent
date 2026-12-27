@@ -416,6 +416,20 @@ pub fn definitions() -> Value {
 					"macro_id": {"type": "string", "description": "The macro this reply uses, if any."},
 					"article_id": {"type": "string", "description": "The Knowledgebase article this reply answers from, if any. The player sees it as a card under the reply."},
 					"broken_promise": {"type": "string", "description": BROKEN_PROMISE},
+					"links": {
+						"type": "array",
+						"maxItems": 5,
+						"description": "One entry for each link in content that is off the allowlist, so staff can decide quickly. Leave it out when there is none.",
+						"items": {
+							"type": "object",
+							"properties": {
+								"url": {"type": "string", "description": "The link, exactly as written in content."},
+								"reason": {"type": "string", "description": "Why the player needs it and who runs the site, in one line of at most 200 characters. No player names or personal details."},
+								"suggest_site": {"type": "boolean", "description": "True to suggest that admins always allow this site. Only for the official site of a company or project that other players will need too, such as a graphics driver maker."}
+							},
+							"required": ["url", "reason"]
+						}
+					},
 					"offers_fix": {"type": "boolean", "description": "True when the reply gives the player a fix or a step that should solve the problem. On Discord the player then gets It's fixed and I fixed it myself buttons. False or left out for questions, requests and everything else."}
 				}),
 				&["content"]
@@ -774,7 +788,13 @@ pub fn route(name: &str, input: &Value, ticket_id: Uuid, turn_id: Uuid) -> Optio
 			"support_agent_reply",
 			ticket_id,
 			turn_id,
-			pick(input, &["content", "macro_id", "article_id", "offers_fix"]),
+			pick(input, &[
+				"content",
+				"macro_id",
+				"article_id",
+				"links",
+				"offers_fix"
+			]),
 			Kind::Reply,
 		),
 		"add_note" => ticket_write(
@@ -890,8 +910,21 @@ pub fn route(name: &str, input: &Value, ticket_id: Uuid, turn_id: Uuid) -> Optio
 #[cfg(test)]
 mod tests {
 	use serde_json::json;
+	use uuid::Uuid;
 
-	use super::label;
+	use super::{label, route};
+
+	#[test]
+	fn a_reply_carries_the_reasons_for_its_links() {
+		let links = json!([{
+			"url": "https://www.intel.com/x",
+			"reason": "Intel's own driver page",
+			"suggest_site": true
+		}]);
+		let input = json!({ "content": "[here](https://www.intel.com/x)", "links": links });
+		let route = route("reply", &input, Uuid::nil(), Uuid::nil());
+		assert_eq!(route.map(|route| route.arguments["body"]["links"].clone()), Some(links));
+	}
 
 	#[test]
 	fn labels_are_plain_and_leave_links_out() {
