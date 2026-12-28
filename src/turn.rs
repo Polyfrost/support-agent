@@ -18,6 +18,7 @@ use crate::{
 	mods::Source,
 	render::{self, Digest, KbArticle, RawSlice, TurnView},
 	spark,
+	stream::Step,
 	tools::{self, Kind, PROGRESS, USE_OPUS},
 };
 
@@ -30,10 +31,12 @@ const MIN_TOOL_TIME: Duration = Duration::from_secs(5);
 const NO_TIME_NOTE: &str =
 	"There's no time left this turn for more lookups. Reply with what you have.";
 const AUDIT_HOLD: &str = "This is the daily check, so nothing goes to the player unless \
-	 something we owed them didn't happen. If it did (an unanswered message, a promised \
-	 update), call this again with broken_promise saying what. Otherwise fix your notes \
-	 and send nothing.";
-const SLOW_TOOL_NOTE: &str = "That took too long and was stopped. Try something else, or reply with what you have.";
+                          something we owed them didn't happen. If it did (an \
+                          unanswered message, a promised update), call this again with \
+                          broken_promise saying what. Otherwise fix your notes and send \
+                          nothing.";
+const SLOW_TOOL_NOTE: &str = "That took too long and was stopped. Try something else, \
+                              or reply with what you have.";
 const MAX_STEPS: usize = 40;
 const REPLY_WAITS: &str = "Not done: read the issue result first, then call this again.";
 const SCREENING_WAIT: Duration = Duration::from_secs(15);
@@ -90,8 +93,9 @@ const SLICE_BATCH: usize = 4;
 const MACRO_PREVIEW: usize = 600;
 const BUDGET_NOTE: &str =
 	"This turn's reading budget is used up. Stop reading and reply with what you have.";
-const LAST_STEP_NOTE: &str = "This is the turn's last step, and nothing you look up now can be used. If the \
-	 player or a staff whisper needs an answer, call reply now with what you have.";
+const LAST_STEP_NOTE: &str = "This is the turn's last step, and nothing you look up now \
+                              can be used. If the player or a staff whisper needs an \
+                              answer, call reply now with what you have.";
 const ATTACHMENT_TEXT: &str = "support_agent_attachment_text";
 const MACROS: &str = "support_agent_macros";
 const READ_MACRO: &str = "get_support_agent_macro";
@@ -209,7 +213,29 @@ struct Turn<'a> {
 	tool_started: Option<Instant>,
 	tool_time: Duration,
 	wake: Option<String>,
-	progress: mpsc::Sender<Value>,
+	progress: Progress,
+}
+
+#[derive(Clone)]
+struct Progress {
+	steps: mpsc::Sender<Value>,
+	ticket_id: Uuid,
+	turn_id: Uuid,
+}
+
+impl Progress {
+	fn send(&self, kind: &str, text: &str) {
+		if !text.trim().is_empty() {
+			let _ = self.steps.try_send(json!({
+				"id": self.ticket_id,
+				"body": { "turn_id": self.turn_id, "kind": kind, "text": text }
+			}));
+		}
+	}
+
+	fn tool(&self, text: &str) {
+		self.send("tool", text);
+	}
 }
 
 /// Sends the steps one at a time, away from the turn, so a slow backend only
@@ -272,8 +298,9 @@ fn files_bug(call: &Value) -> bool {
 	)
 }
 
-/// A reply written next to the filing call assumes it worked, so the call goes first.
-/// Calls before the reply stay put: a new category can change how the issue is filed.
+/// A reply written next to the filing call assumes it worked, so the call goes
+/// first. Calls before the reply stay put: a new category can change how the
+/// issue is filed.
 fn file_before_reply(calls: &mut [Value]) {
 	if let Some(reply) = calls
 		.iter()
@@ -497,9 +524,9 @@ fn slice_text(value: &Value) -> String {
 	}
 }
 
-/// `PolyPlus` ends every crash report with this note. A digest that mentions it reads
-/// like prompt injection to the screening classifier, so the exact text is left
-/// out. A changed note stays in and gets screened.
+/// `PolyPlus` ends every crash report with this note. A digest that mentions it
+/// reads like prompt injection to the screening classifier, so the exact text
+/// is left out. A changed note stays in and gets screened.
 fn without_ai_note(slices: &str) -> String {
 	slices
 		.lines()
@@ -796,10 +823,17 @@ impl Turn<'_> {
 	}
 
 	async fn model(&mut self, model: Model, body: &Value) -> Result<Message, TurnError> {
+		let progress = self.progress.clone();
+		let mut on_step = |step: Step<'_>| match step {
+			Step::Thinking(text) => progress.send("thinking", text),
+			Step::Text(text) => progress.send("text", text),
+			Step::Tool("reply") => progress.tool("Writing a reply"),
+			Step::Tool(_) => {}
+		};
 		match self
 			.agent
 			.anthropic
-			.create(&self.key_ref, body, self.deadline)
+			.stream(&self.key_ref, body, self.deadline, &mut on_step)
 			.await
 		{
 			Ok(message) => {
@@ -1018,6 +1052,9 @@ impl Turn<'_> {
 			return Ok(None);
 		};
 		let id = render::text(chosen, "id");
+		let name = render::text(chosen, "name");
+		self.progress
+			.tool(&format!("Picked a macro: {}", render::unwrap(&name)));
 		let rendered = self
 			.optional(READ_MACRO, json!({ "id": id, "ticket_id": self.ticket_id }))
 			.await?
@@ -1094,6 +1131,10 @@ impl Turn<'_> {
 			&& self.haiku()
 			&& self.agent.backend.has_tool(ATTACHMENT_TEXT).await
 		{
+			self.progress.tool(&match fresh.len() {
+				1 => "Reading a log".to_owned(),
+				count => format!("Reading {count} logs"),
+			});
 			let lookup = self.lookup();
 			let done = join_all(fresh.iter().map(|id| lookup.digest(id))).await;
 			let mut failure = None;
@@ -1202,15 +1243,6 @@ impl Turn<'_> {
 		done.map_err(|_| Slow::TimedOut)
 	}
 
-	fn progress(&self, kind: &str, text: &str) {
-		if !text.trim().is_empty() {
-			let _ = self.progress.try_send(json!({
-				"id": self.ticket_id,
-				"body": { "turn_id": self.turn_id, "kind": kind, "text": text }
-			}));
-		}
-	}
-
 	fn audit_only(&self) -> bool {
 		self.wake.as_deref().is_some_and(|wake| {
 			let reasons: Vec<&str> = wake
@@ -1261,7 +1293,7 @@ impl Turn<'_> {
 		let name = render::text(block, "name");
 		let input = block.get("input").cloned().unwrap_or_else(|| json!({}));
 		if name == USE_OPUS {
-			self.progress("tool", &tools::label(&name, &input));
+			self.progress.tool(&tools::label(&name, &input));
 			let (text, error) = self.use_opus(model);
 			return Ok(tool_result(&id, &text, error));
 		}
@@ -1280,7 +1312,7 @@ impl Turn<'_> {
 			if self.used_tokens >= self.budget_tokens {
 				return Ok(tool_result(&id, BUDGET_NOTE, true));
 			}
-			self.progress("tool", &tools::label(&name, &input));
+			self.progress.tool(&tools::label(&name, &input));
 			let agent = self.agent;
 			let text =
 				|key: &str| input.get(key).and_then(Value::as_str).unwrap_or_default();
@@ -1365,7 +1397,7 @@ impl Turn<'_> {
 				true,
 			));
 		}
-		self.progress("tool", &tools::label(&name, &input));
+		self.progress.tool(&tools::label(&name, &input));
 		let agent = self.agent;
 		let called = if route.kind == Kind::Read {
 			match self
@@ -1465,12 +1497,6 @@ impl Turn<'_> {
 			let body = Self::request(model, &effort, &system, &tools, &messages);
 			let started = Instant::now();
 			let message = self.model(model, &body).await?;
-			for block in &message.content {
-				let kind = render::text(block, "type");
-				if matches!(kind.as_str(), "thinking" | "text") {
-					self.progress(&kind, &render::text(block, &kind));
-				}
-			}
 			self.last_request = Some((model, body, started));
 			if self.delivery.is_none() {
 				self.ran_model = model;
@@ -1864,7 +1890,11 @@ pub async fn run(
 		tool_started: None,
 		tool_time: Duration::ZERO,
 		wake,
-		progress,
+		progress: Progress {
+			steps: progress,
+			ticket_id,
+			turn_id: started.turn_id,
+		},
 	};
 	tracing::info!(
 		ticket = %ticket_id,
@@ -1986,8 +2016,10 @@ fn trim_middle(text: &str, limit: usize) -> String {
 
 #[cfg(test)]
 mod tests {
-	use std::collections::HashSet;
-	use std::sync::{Arc, Mutex};
+	use std::{
+		collections::HashSet,
+		sync::{Arc, Mutex},
+	};
 
 	use reqwest::Client;
 	use serde_json::{Value, json};
@@ -1997,10 +2029,12 @@ mod tests {
 		AI_NOTE, LAST_STEP_NOTE, PROGRESS, PROGRESS_QUEUE, draft_order,
 		file_before_reply, not_filed, run, send_order, tool_result, without_ai_note,
 	};
-	use crate::agent::Agent;
-	use crate::anthropic::{Anthropic, CallError, FakeModel, Message, Usage};
-	use crate::backend::{Backend, CallFailure, Stub};
-	use crate::eval::eval_config;
+	use crate::{
+		agent::Agent,
+		anthropic::{Anthropic, CallError, FakeModel, Message, Usage},
+		backend::{Backend, CallFailure, Stub},
+		eval::eval_config,
+	};
 
 	struct WhisperTicket {
 		tools: HashSet<String>,

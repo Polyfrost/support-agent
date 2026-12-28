@@ -120,17 +120,18 @@ fn dispatch(name: &str, data: &str, scheduler: &Scheduler) -> bool {
 }
 
 #[derive(Default)]
-struct Parser {
-	buffer: String,
+pub struct Parser {
+	buffer: Vec<u8>,
 	event: String,
 	data: String,
 }
 
 impl Parser {
-	fn push(&mut self, chunk: &[u8], mut on_event: impl FnMut(&str, &str)) {
-		self.buffer.push_str(&String::from_utf8_lossy(chunk));
-		while let Some(end) = self.buffer.find('\n') {
-			let line: String = self.buffer.drain(..=end).collect();
+	pub fn push(&mut self, chunk: &[u8], mut on_event: impl FnMut(&str, &str)) {
+		self.buffer.extend_from_slice(chunk);
+		while let Some(end) = self.buffer.iter().position(|byte| *byte == b'\n') {
+			let line: Vec<u8> = self.buffer.drain(..=end).collect();
+			let line = String::from_utf8_lossy(&line);
 			let line = line.trim_end_matches(['\n', '\r']);
 			if line.is_empty() {
 				if !self.data.is_empty() || !self.event.is_empty() {
@@ -299,7 +300,17 @@ pub async fn poll(
 mod tests {
 	use serde_json::json;
 
-	use super::wake_of;
+	use super::{Parser, wake_of};
+
+	#[test]
+	fn a_character_split_between_chunks_survives() {
+		let mut parser = Parser::default();
+		let mut seen = Vec::new();
+		for byte in "data: é ✓\n\n".as_bytes() {
+			parser.push(&[*byte], |_, data| seen.push(data.to_owned()));
+		}
+		assert_eq!(seen, ["é ✓"]);
+	}
 
 	#[test]
 	fn audits_wake_as_audit() {
