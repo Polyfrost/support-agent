@@ -22,7 +22,7 @@ use tokio::{process::Command, task, time::timeout};
 use uuid::Uuid;
 use zip::ZipArchive;
 
-use crate::repos::{LINE_CHARS, age, clip};
+use crate::repos::{LINE_CHARS, age, clip, normalize};
 
 pub const USER_AGENT: &str = "Polyfrost-support-agent";
 const MODRINTH: &str = "https://api.modrinth.com/v2";
@@ -46,6 +46,16 @@ const METADATA: [&str; 5] = [
 	"META-INF/neoforge.mods.toml",
 	"META-INF/mods.toml",
 	"mcmod.info",
+];
+const SOURCE_LINKS: [&str; 2] =
+	["/contact/sources", "/quilt_loader/metadata/contact/sources"];
+const OTHER_LINKS: [&str; 6] = [
+	"/contact/issues",
+	"/contact/homepage",
+	"/quilt_loader/metadata/contact/issues",
+	"/quilt_loader/metadata/contact/homepage",
+	"/0/url",
+	"/modList/0/url",
 ];
 
 pub async fn read_capped(mut response: Response, cap: usize) -> Result<Vec<u8>, String> {
@@ -188,6 +198,53 @@ fn capped(names: &[String]) -> String {
 		let _ = write!(out, ", … {} more", names.len() - LIST_NAMES);
 	}
 	out
+}
+
+fn github_repo(link: &str) -> Option<String> {
+	let link = link.trim();
+	let link = link
+		.strip_prefix("https://")
+		.or_else(|| link.strip_prefix("http://"))?;
+	let path = link
+		.strip_prefix("www.")
+		.unwrap_or(link)
+		.strip_prefix("github.com/")?;
+	let mut parts = path.split(['/', '?', '#']);
+	normalize(&format!("{}/{}", parts.next()?, parts.next()?))
+}
+
+enum Repo {
+	Source(String),
+	/// Closed mods often have a public repo for issues only.
+	Linked(String),
+}
+
+fn repo_in(metadata: &str) -> Option<Repo> {
+	if let Ok(json) = serde_json::from_str::<Value>(metadata) {
+		let first = |keys: &[&str]| {
+			keys.iter()
+				.filter_map(|key| json.pointer(key).and_then(Value::as_str))
+				.find_map(github_repo)
+		};
+		return first(&SOURCE_LINKS)
+			.map(Repo::Source)
+			.or_else(|| first(&OTHER_LINKS).map(Repo::Linked));
+	}
+	metadata
+		.lines()
+		.filter_map(|line| line.split_once('='))
+		.filter(|(key, _)| matches!(key.trim(), "issueTrackerURL" | "displayURL"))
+		.find_map(|(_, value)| github_repo(value.split(['"', '\'']).nth(1)?))
+		.map(Repo::Linked)
+}
+
+fn jar_repo(jar: &Path) -> Option<Repo> {
+	let (mut archive, _) = open(jar).ok()?;
+	let mut budget = MAX_READ;
+	METADATA
+		.iter()
+		.filter_map(|name| text_of(&mut archive, name, &mut budget))
+		.find_map(|text| repo_in(&text))
 }
 
 fn open(jar: &Path) -> Result<(ZipArchive<File>, Vec<String>), String> {
@@ -715,7 +772,52 @@ impl Mods {
 		Ok((text(file, "url"), label))
 	}
 
+	async fn listed_repo(&self, project: &str) -> Option<Repo> {
+		let project = project
+			.strip_prefix("https://cdn.modrinth.com/data/")
+			.and_then(|path| path.split('/').next())
+			.unwrap_or(project);
+		if !valid_project(project) {
+			return github_repo(project).map(Repo::Linked);
+		}
+		let project: Value = self
+			.http
+			.get(format!("{MODRINTH}/project/{project}"))
+			.header(header::USER_AGENT, USER_AGENT)
+			.timeout(API_LIMIT)
+			.send()
+			.await
+			.ok()?
+			.json()
+			.await
+			.ok()?;
+		github_repo(project.get("source_url")?.as_str()?).map(Repo::Source)
+	}
+
 	async fn jar(&self, source: &Source<'_>) -> Result<(PathBuf, String), String> {
+		let (jar, mut label) = self.download(source).await?;
+		let path = jar.clone();
+		let repo = match task::spawn_blocking(move || jar_repo(&path)).await {
+			Ok(Some(Repo::Source(repo))) => Some(Repo::Source(repo)),
+			other => self
+				.listed_repo(source.project.trim())
+				.await
+				.or(other.ok().flatten()),
+		};
+		let _ = match repo {
+			Some(Repo::Source(repo)) => {
+				write!(label, "\nPublic source on GitHub: {repo}")
+			}
+			Some(Repo::Linked(repo)) => write!(
+				label,
+				"\nGitHub repo, which may only hold issues and no source: {repo}"
+			),
+			None => Ok(()),
+		};
+		Ok((jar, label))
+	}
+
+	async fn download(&self, source: &Source<'_>) -> Result<(PathBuf, String), String> {
 		let project = source.project.trim();
 		let (url, label) = if project.starts_with("http") {
 			(
@@ -912,7 +1014,9 @@ async fn run_decompiler(
 mod tests {
 	use uuid::Uuid;
 
-	use super::{OWNED, allowed_url, cache_file, cache_name, class_path, signatures};
+	use super::{
+		OWNED, Repo, allowed_url, cache_file, cache_name, class_path, repo_in, signatures,
+	};
 
 	#[test]
 	fn only_cache_files_are_evicted() {
@@ -946,6 +1050,45 @@ mod tests {
 			"https://cdn.modrinth.com@evil.example/data/x.jar"
 		));
 		assert!(!allowed_url("https://example.com/mod.jar"));
+	}
+
+	#[test]
+	fn the_source_repo_comes_from_the_metadata() {
+		let repo_in = |metadata| {
+			repo_in(metadata).map(|repo| match repo {
+				Repo::Source(repo) => format!("source {repo}"),
+				Repo::Linked(repo) => format!("linked {repo}"),
+			})
+		};
+		assert_eq!(
+			repo_in(
+				r#"{"contact": {"homepage": "https://modrinth.com/mod/x", "issues": "https://github.com/Owner/Mod/issues", "sources": "https://gitlab.com/a/b"}}"#
+			)
+			.as_deref(),
+			Some("linked owner/mod")
+		);
+		assert_eq!(
+			repo_in(r#"{"quilt_loader": {"metadata": {"contact": {"sources": "https://github.com/a/b.git"}}}}"#)
+				.as_deref(),
+			Some("source a/b")
+		);
+		assert_eq!(
+			repo_in(r#"[{"modid": "x", "url": "https://github.com/a/b"}]"#).as_deref(),
+			Some("linked a/b")
+		);
+		assert_eq!(
+			repo_in(
+				"license=\"MIT\"\nissueTrackerURL = \"https://github.com/a/b/issues\" #optional"
+			)
+			.as_deref(),
+			Some("linked a/b")
+		);
+		assert_eq!(
+			repo_in(
+				r#"{"contact": {"sources": "https://github.com.evil.example/a/b", "homepage": "https://github.com/a"}}"#
+			),
+			None
+		);
 	}
 
 	#[test]

@@ -295,7 +295,7 @@ fn grading_sample(tickets: &[TicketResult], size: usize, seed: u64) -> Vec<Strin
 	ids
 }
 
-fn eval_config() -> Result<Config, String> {
+pub fn eval_config() -> Result<Config, String> {
 	Ok(Config {
 		backend_url: String::new(),
 		token: Secret::new(String::new()),

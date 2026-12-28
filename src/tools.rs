@@ -336,9 +336,10 @@ pub fn definitions() -> Value {
 			"Download a third-party mod's jar and list what's inside: its metadata \
 			 file, entrypoints, mixin configs with their mixin classes, bundled jars \
 			 and its biggest packages. Use it to check a crash or conflict against the \
-			 mod's real code when its source isn't on GitHub, or the source may not \
-			 match the version the player runs. Then use read_mod_file and \
-			 decompile_class with the same mod fields.",
+			 mod's real code. The answer names the mod's public \
+			 GitHub repo when it has one: read that with search_code, find_files and \
+			 read_code first. Otherwise use read_mod_file and decompile_class with the \
+			 same mod fields.",
 			object(&jar_fields(&json!({})), &["mod"])
 		),
 		tool(
@@ -356,7 +357,9 @@ pub fn definitions() -> Value {
 		tool(
 			"decompile_class",
 			"Decompile one class from a mod's jar, such as a mixin from inspect_mod, to \
-			 read what it really does. At most 600 lines.",
+			 read what it really does. At most 600 lines, which uses up a lot of the \
+			 reading budget. Only for a mod with no public source on GitHub, or when \
+			 the repo doesn't have the player's version.",
 			object(
 				&jar_fields(&json!({
 					"class": {"type": "string", "description": "The class name, such as com.example.mixin.FooMixin."}
@@ -423,12 +426,13 @@ pub fn definitions() -> Value {
 		),
 		tool(
 			"update_ticket",
-			"Change the ticket's fields: your notes (agent_notes), category, projects, \
-			 tags, language, priority (raise only), status and resolution, or a snooze. \
-			 Send only the fields you change.",
+			"Change the ticket's fields: your notes (agent_notes), subject, category, \
+			 projects, tags, language, priority (raise only), status and resolution, or \
+			 a snooze. Send only the fields you change.",
 			object(
 				&json!({
 					"agent_notes": {"type": "string", "description": "Your notes, at most 40 lines, in English. Replaces the old notes."},
+					"subject": {"type": "string", "maxLength": 60, "description": "A new ticket title, only when <subject> doesn't say what the problem is. English, one line, no player names."},
 					"category": {"type": "string", "description": "crash, bug, performance, how_to, cosmetics_store, account, feature_request, partnership, appeal or other."},
 					"project_ids": {"type": "array", "items": {"type": "string"}},
 					"tags": {"type": "array", "items": {"type": "string"}},
@@ -726,6 +730,7 @@ pub fn route(name: &str, input: &Value, ticket_id: Uuid, turn_id: Uuid) -> Optio
 				input,
 				&[
 					"agent_notes",
+					"subject",
 					"category",
 					"project_ids",
 					"tags",

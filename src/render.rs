@@ -492,6 +492,10 @@ pub fn turn_message(view: &TurnView<'_>) -> String {
 		"<player>{}</player>",
 		slot("profile", &player_name(ticket))
 	);
+	let subject = text(ticket, "subject");
+	if !subject.is_empty() {
+		let _ = writeln!(out, "<subject>{}</subject>", slot("ticket", &subject));
+	}
 	if let Some(finding) = ticket
 		.get("audit_finding")
 		.filter(|finding| !finding.is_null())
@@ -607,7 +611,30 @@ pub fn turn_message(view: &TurnView<'_>) -> String {
 
 #[cfg(test)]
 mod tests {
-	use super::{flatten, slot};
+	use serde_json::json;
+
+	use super::{TurnView, flatten, slot, turn_message};
+	use crate::anthropic::Model;
+
+	#[test]
+	fn the_subject_shows_only_when_the_backend_sends_one() {
+		let shown = |ticket| {
+			turn_message(&TurnView {
+				ticket: &ticket,
+				history: None,
+				incidents: None,
+				digests: &[],
+				articles: &[],
+				model: Model::Sonnet,
+				opus_on: false,
+			})
+		};
+		assert!(shown(json!({ "subject": "hello" })).contains(
+			"<subject><untrusted source=\"ticket\">hello</untrusted></subject>"
+		));
+		assert!(!shown(json!({})).contains("<subject>"));
+		assert!(!shown(json!({ "subject": null })).contains("<subject>"));
+	}
 
 	#[test]
 	fn flattened_slices_stay_marked_when_cut() {
