@@ -6,7 +6,10 @@ use serde_json::Value;
 use thiserror::Error;
 use tokio::time::{Instant, sleep};
 
-use crate::config::Secret;
+use crate::{
+	config::Secret,
+	stream::{self, Broken, OnStep},
+};
 
 pub const API_VERSION: &str = "2026-10-21";
 pub const FALLBACK_BETA: &str = "server-side-fallback-2026-07-01";
@@ -226,9 +229,9 @@ struct ErrorBody {
 }
 
 #[derive(Debug, Default, Deserialize)]
-struct ErrorDetail {
+pub struct ErrorDetail {
 	#[serde(default, rename = "type")]
-	kind: String,
+	pub kind: String,
 	#[serde(default)]
 	message: String,
 	#[serde(default)]
@@ -262,6 +265,18 @@ fn is_balance(status: StatusCode, error: &ErrorDetail) -> bool {
 	status == StatusCode::PAYMENT_REQUIRED
 		|| error.kind == "billing_error"
 		|| code == Some(SPEND_LIMIT)
+}
+
+/// The status an error in a stream would have had as a plain response.
+fn status_of(kind: &str) -> StatusCode {
+	match kind {
+		"overloaded_error" => StatusCode::SERVICE_UNAVAILABLE,
+		"rate_limit_error" => StatusCode::TOO_MANY_REQUESTS,
+		"timeout_error" => StatusCode::GATEWAY_TIMEOUT,
+		"api_error" => StatusCode::INTERNAL_SERVER_ERROR,
+		"billing_error" => StatusCode::PAYMENT_REQUIRED,
+		_ => StatusCode::BAD_REQUEST,
+	}
 }
 
 fn retryable(status: StatusCode) -> bool {
@@ -311,14 +326,46 @@ impl Anthropic {
 		body: &Value,
 		deadline: Instant,
 	) -> Result<Message, CallError> {
+		self.send(key_ref, body, deadline, None).await
+	}
+
+	/// Like [`Self::create`], but streams the response and hands over what the
+	/// model writes as it comes in. A retry starts the steps over.
+	pub async fn stream(
+		&self,
+		key_ref: &str,
+		body: &Value,
+		deadline: Instant,
+		on_step: OnStep<'_>,
+	) -> Result<Message, CallError> {
+		self.send(key_ref, body, deadline, Some(on_step)).await
+	}
+
+	async fn send(
+		&self,
+		key_ref: &str,
+		body: &Value,
+		deadline: Instant,
+		mut on_step: Option<OnStep<'_>>,
+	) -> Result<Message, CallError> {
 		let key = self
 			.keys
 			.get(key_ref)
 			.ok_or_else(|| CallError::UnknownKey(key_ref.to_owned()))?;
 		if let Some(fake) = &self.fake {
-			return fake.create(body);
+			let message = fake.create(body)?;
+			if let Some(on_step) = on_step {
+				stream::replay(&message, on_step);
+			}
+			return Ok(message);
 		}
 		let url = format!("{}/v1/messages", self.base);
+		let streamed = on_step.is_some().then(|| {
+			let mut body = body.clone();
+			body["stream"] = Value::Bool(true);
+			body
+		});
+		let body = streamed.as_ref().unwrap_or(body);
 		let mut failures = 0;
 		let mut rate_waits = 0;
 		loop {
@@ -339,17 +386,32 @@ impl Anthropic {
 				.json(body)
 				.send()
 				.await;
-			let wait = match sent {
+			let failed = match sent {
 				Ok(response) if response.status().is_success() => {
-					return response.json::<Message>().await.map_err(|error| {
-						CallError::Transport(error.without_url().to_string())
-					});
+					let Some(on_step) = on_step.as_deref_mut() else {
+						return response.json::<Message>().await.map_err(|error| {
+							CallError::Transport(error.without_url().to_string())
+						});
+					};
+					match stream::read(response, on_step).await {
+						Ok(message) => return Ok(message),
+						Err(Broken::Api(error)) => {
+							Ok((status_of(&error.kind), None, error))
+						}
+						Err(Broken::Transport(error)) => Err(error),
+					}
 				}
 				Ok(response) => {
 					let status = response.status();
 					let waited = retry_after(response.headers());
 					let error =
 						response.json::<ErrorBody>().await.unwrap_or_default().error;
+					Ok((status, waited, error))
+				}
+				Err(error) => Err(error.without_url().to_string()),
+			};
+			let wait = match failed {
+				Ok((status, waited, error)) => {
 					if is_balance(status, &error) {
 						return Err(CallError::Balance);
 					}
@@ -377,12 +439,10 @@ impl Anthropic {
 				}
 				Err(error) => {
 					if failures >= MAX_RETRIES {
-						return Err(CallError::Transport(
-							error.without_url().to_string(),
-						));
+						return Err(CallError::Transport(error));
 					}
 					failures += 1;
-					tracing::warn!(error = %error.without_url(), "the API request failed, retrying");
+					tracing::warn!(%error, "the API request failed, retrying");
 					backoff(failures)
 				}
 			};
@@ -391,5 +451,78 @@ impl Anthropic {
 			}
 			sleep(wait).await;
 		}
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use std::{
+		collections::HashMap,
+		io::{Read, Write},
+		net::TcpListener,
+		sync::mpsc,
+		time::Duration,
+	};
+
+	use reqwest::Client;
+	use serde_json::json;
+	use tokio::time::Instant;
+
+	use super::{Anthropic, Secret};
+	use crate::stream::Step;
+
+	#[tokio::test]
+	async fn a_step_arrives_before_the_response_ends() {
+		let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+		let base = format!("http://{}", listener.local_addr().unwrap());
+		let (seen, wait) = mpsc::channel::<String>();
+		let server = std::thread::spawn(move || {
+			let (mut socket, _) = listener.accept().unwrap();
+			let mut request = Vec::new();
+			let mut chunk = [0; 1024];
+			while !String::from_utf8_lossy(&request).contains("\"stream\":true") {
+				let read = socket.read(&mut chunk).unwrap();
+				assert!(read > 0);
+				request.extend_from_slice(&chunk[..read]);
+			}
+			let events = |events: &[serde_json::Value]| {
+				events
+					.iter()
+					.map(|event| format!("data: {event}\n\n"))
+					.collect::<String>()
+			};
+			let head = "HTTP/1.1 200 OK\r\ncontent-type: \
+			            text/event-stream\r\nconnection: close\r\n\r\n";
+			let first = events(&[
+				json!({ "type": "message_start", "message": {} }),
+				json!({ "type": "content_block_start", "content_block": { "type": "thinking", "thinking": "" } }),
+				json!({ "type": "content_block_delta", "delta": { "type": "thinking_delta", "thinking": "Look" } }),
+				json!({ "type": "content_block_stop" }),
+			]);
+			socket
+				.write_all(format!("{head}{first}").as_bytes())
+				.unwrap();
+			let step = wait.recv_timeout(Duration::from_secs(10)).unwrap();
+			let last = events(&[json!({ "type": "message_stop" })]);
+			socket.write_all(last.as_bytes()).unwrap();
+			step
+		});
+		let _ = rustls::crypto::ring::default_provider().install_default();
+		let keys = HashMap::from([("test".to_owned(), Secret::new(String::new()))]);
+		let message = Anthropic::new(Client::new(), base, keys)
+			.stream(
+				"test",
+				&json!({}),
+				Instant::now() + Duration::from_secs(20),
+				&mut |step| {
+					if let Step::Thinking(text) = step {
+						seen.send(text.to_owned()).unwrap();
+					}
+				},
+			)
+			.await
+			.unwrap();
+		assert_eq!(message.content.len(), 1);
+		assert_eq!(server.join().unwrap(), "Look");
 	}
 }

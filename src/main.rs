@@ -13,6 +13,7 @@ mod repos;
 mod scheduler;
 mod sentry;
 mod spark;
+mod stream;
 mod tools;
 mod turn;
 
