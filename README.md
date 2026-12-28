@@ -140,7 +140,7 @@ Ctrl+C, SIGTERM on Linux or Ctrl+Break on Windows. Running turns get the grace p
 4. New logs and crash reports are read by Haiku into a short digest. The backend screens each digest before Sonnet sees it.
 5. Sonnet works the ticket with the agent tools, and can move the turn to Opus when it's stuck. A turn sends at most one reply. Each lookup gets at most 90 seconds and always leaves a minute of the turn for the reply; one that runs over tells the model to try something else. A turn that still runs out of time mostly waiting on tools counts for the ticket but not toward the circuit breaker.
 6. On a daily check (a wake whose only reason is `audit`), a reply or file request goes out only when the model says which promise was broken.
-7. Usage and cost go back to the backend after every model call.
+7. Usage and cost go back to the backend after every model call. The thinking summary, any text and a short label for each tool go to `support_agent_progress` for staff. The main model call is streamed, so thinking and text go out a paragraph at a time while it still writes. Those calls run beside the turn and are dropped when the backend is slow or lacks the tool.
 
 When a key's organization runs out of credit, the turn tells the backend and retries once on the next key.
 

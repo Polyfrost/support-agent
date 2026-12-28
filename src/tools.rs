@@ -7,6 +7,7 @@ const BROKEN_PROMISE: &str = "Only on the daily check (a <wake> that lists only 
 	 player and didn't do, such as an unanswered message or a promised update. Without \
 	 it, nothing goes to the player on the daily check.";
 pub const USE_OPUS: &str = "use_opus";
+pub const PROGRESS: &str = "support_agent_progress";
 
 pub const LOCAL_TOOLS: &[&str] = &[
 	"search_code",
@@ -27,6 +28,7 @@ pub const BACKEND_TOOLS: &[&str] = &[
 	"support_agent_work",
 	"support_agent_contact_history",
 	"support_agent_usage",
+	PROGRESS,
 	"support_agent_key_empty",
 	"screen_support_agent_digest",
 	"support_agent_incidents",
@@ -630,6 +632,66 @@ fn with_turn(mut body: Map<String, Value>, turn_id: Uuid) -> Value {
 	Value::Object(body)
 }
 
+/// A short line for staff about a tool call. Links are left out, since they can
+/// be signed.
+pub fn label(name: &str, input: &Value) -> String {
+	let field = |key: &str| {
+		let words: Vec<&str> = input
+			.get(key)
+			.and_then(Value::as_str)
+			.unwrap_or_default()
+			.split_whitespace()
+			.map(|word| if word.contains("://") { "(link)" } else { word })
+			.collect();
+		words.join(" ")
+	};
+	let label = match name {
+		"search_code" => format!("Searching {}: {}", field("repo"), field("q")),
+		"find_files" => format!("Finding files in {}: {}", field("repo"), field("name")),
+		"read_code" => format!("Reading {} {}", field("repo"), field("path")),
+		"read_spark" => "Reading a spark profile".to_owned(),
+		"search_sentry" => format!("Searching Sentry: {}", field("query")),
+		"read_sentry_issue" => format!("Reading Sentry issue {}", field("issue_id")),
+		"inspect_mod" => format!("Inspecting the mod jar: {}", field("mod")),
+		"read_mod_file" => {
+			format!(
+				"Reading {} from the mod jar: {}",
+				field("path"),
+				field("mod")
+			)
+		}
+		"decompile_class" => {
+			format!(
+				"Decompiling {} from the mod jar: {}",
+				field("class"),
+				field("mod")
+			)
+		}
+		"read_log" if !field("grep").is_empty() => {
+			format!("Searching a log: {}", field("grep"))
+		}
+		"read_log" => "Reading a log".to_owned(),
+		"search_articles" => format!("Searching the Knowledgebase: {}", field("q")),
+		"read_article" => "Reading a Knowledgebase article".to_owned(),
+		"list_macros" => format!("Looking through the macros: {}", field("q")),
+		"read_macro" => "Reading a macro".to_owned(),
+		"release_notes" => "Reading release notes".to_owned(),
+		"search_issues" => format!("Searching issues: {}", field("q")),
+		"search_findings" => format!("Searching findings: {}", field("q")),
+		"read_findings" => format!("Reading findings: {}", field("key")),
+		"write_findings" => format!("Saving findings: {}", field("key")),
+		"reply" => "Sending the reply".to_owned(),
+		"add_note" => "Adding a note".to_owned(),
+		"update_ticket" => "Updating the ticket".to_owned(),
+		"request_files" => "Requesting files".to_owned(),
+		"file_issue" => format!("Filing an issue in {}", field("repo")),
+		"hand_off" => "Handing the ticket to a person".to_owned(),
+		USE_OPUS => "Moving to Opus".to_owned(),
+		other => format!("Using {}", other.replace('_', " ")),
+	};
+	label.trim_end_matches([':', ' ']).to_owned()
+}
+
 fn ticket_write(
 	tool: &'static str,
 	ticket_id: Uuid,
@@ -823,4 +885,30 @@ pub fn route(name: &str, input: &Value, ticket_id: Uuid, turn_id: Uuid) -> Optio
 		},
 		_ => return None,
 	})
+}
+
+#[cfg(test)]
+mod tests {
+	use serde_json::json;
+
+	use super::label;
+
+	#[test]
+	fn labels_are_plain_and_leave_links_out() {
+		assert_eq!(
+			label("read_code", &json!({ "repo": "a/b", "path": "src/x.java" })),
+			"Reading a/b src/x.java"
+		);
+		assert_eq!(
+			label(
+				"inspect_mod",
+				&json!({ "mod": "https://x.example/m.jar?sig=secret" })
+			),
+			"Inspecting the mod jar: (link)"
+		);
+		assert_eq!(
+			label("list_macros", &json!({})),
+			"Looking through the macros"
+		);
+	}
 }
