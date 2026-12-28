@@ -418,7 +418,6 @@ pub fn definitions() -> Value {
 					"broken_promise": {"type": "string", "description": BROKEN_PROMISE},
 					"links": {
 						"type": "array",
-						"maxItems": 5,
 						"description": "One entry for each link in content that is off the allowlist, so staff can decide quickly. Leave it out when there is none.",
 						"items": {
 							"type": "object",
