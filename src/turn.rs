@@ -433,6 +433,18 @@ fn kb_picks(found: &Value) -> Vec<KbArticle> {
 	picks
 }
 
+async fn spark_file(agent: &Agent, turn_id: Uuid, id: &str) -> Result<String, String> {
+	let found = agent
+		.backend
+		.call(media::TOOL, json!({ "id": id, "turn_id": turn_id }))
+		.await
+		.map_err(|error| match error {
+			CallFailure::Tool(error) => error.text,
+			other => other.to_string(),
+		})?;
+	spark::read_file(&agent.http, id, &render::text(&found, "url")).await
+}
+
 async fn kb_articles(agent: &Agent, ticket: &Value) -> Vec<KbArticle> {
 	let query = kb_query(ticket);
 	if query.is_empty() {
@@ -1317,6 +1329,7 @@ impl Turn<'_> {
 			let text =
 				|key: &str| input.get(key).and_then(Value::as_str).unwrap_or_default();
 			let repos = &agent.repos;
+			let turn_id = self.turn_id;
 			let jar = || Source {
 				project: text("mod"),
 				mc_version: input.get("mc_version").and_then(Value::as_str),
@@ -1344,6 +1357,9 @@ impl Turn<'_> {
 								input.get("to").and_then(Value::as_u64),
 							)
 							.await
+					}
+					"read_spark" if is_set(&input, "attachment_id") => {
+						spark_file(agent, turn_id, text("attachment_id")).await
 					}
 					"read_spark" => spark::read(&agent.http, text("url")).await,
 					"search_sentry" => agent.sentry.search(text("query")).await,
