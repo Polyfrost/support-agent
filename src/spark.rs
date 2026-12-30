@@ -11,7 +11,10 @@ use flate2::read::GzDecoder;
 use reqwest::{Client, StatusCode, header};
 use tokio::task::spawn_blocking;
 
-use crate::mods::{USER_AGENT, read_capped};
+use crate::{
+	media::download,
+	mods::{USER_AGENT, read_capped},
+};
 
 const USERCONTENT: &str = "https://spark-usercontent.lucko.me/";
 const SAMPLER_TYPE: &str = "application/x-spark-sampler";
@@ -1420,6 +1423,15 @@ pub async fn read(http: &Client, url: &str) -> Result<String, String> {
 		));
 	}
 	let data = read_capped(response, MAX_BYTES).await?;
+	read_bytes(id, data).await
+}
+
+/// A `.sparkprofile` file, which holds the same data as a spark link.
+pub async fn read_file(http: &Client, id: &str, url: &str) -> Result<String, String> {
+	read_bytes(id, download(http, url, MAX_BYTES).await?).await
+}
+
+async fn read_bytes(id: &str, data: Vec<u8>) -> Result<String, String> {
 	let id = id.to_owned();
 	spawn_blocking(move || decode(&id, data))
 		.await
@@ -1448,10 +1460,44 @@ fn decode(id: &str, data: Vec<u8>) -> Result<String, String> {
 
 #[cfg(test)]
 mod tests {
-	use super::{
-		MAX_AUDITED_HOOKS, MAX_FIELDS, MAX_NODES, Msg, TOO_BIG, Thread, decode,
-		integrated_gpu, is_library, jvm_flags, profile_id,
+	use std::{
+		io::{Read, Write},
+		net::TcpListener,
+		thread,
 	};
+
+	use reqwest::Client;
+
+	use super::{
+		BAD, MAX_AUDITED_HOOKS, MAX_FIELDS, MAX_NODES, Msg, TOO_BIG, Thread, decode,
+		integrated_gpu, is_library, jvm_flags, profile_id, read_file,
+	};
+
+	#[tokio::test]
+	async fn an_attached_profile_reads_like_a_link() {
+		let profile = include_bytes!("../tests/fixtures/sampleProf.bin");
+		let listener = TcpListener::bind("127.0.0.1:0").expect("a port");
+		let url = format!("http://{}/a", listener.local_addr().expect("an address"));
+		thread::spawn(move || {
+			for body in [&profile[..], b"PK\x03\x04"] {
+				let (mut socket, _) = listener.accept().expect("a request");
+				let mut request = [0; 1024];
+				let _ = socket.read(&mut request);
+				let head = format!(
+					"HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+					body.len()
+				);
+				let _ = socket.write_all(head.as_bytes());
+				let _ = socket.write_all(body);
+			}
+		});
+		let http = Client::new();
+		assert_eq!(
+			read_file(&http, "file", &url).await,
+			decode("file", profile.to_vec())
+		);
+		assert_eq!(read_file(&http, "file", &url).await, Err(BAD.to_owned()));
+	}
 
 	#[test]
 	fn links_are_checked() {

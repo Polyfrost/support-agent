@@ -54,6 +54,7 @@ pub const BACKEND_TOOLS: &[&str] = &[
 	"support_agent_escalate",
 	"support_agent_file_issue",
 	"support_agent_link_issue",
+	"support_agent_open_ticket",
 	"support_agent_handoff",
 	"support_agent_incident_candidate",
 	"support_agent_kb_gap",
@@ -81,6 +82,7 @@ const ROUTED: &[(&str, &str)] = &[
 	("escalate", "support_agent_escalate"),
 	("file_issue", "support_agent_file_issue"),
 	("link_issue", "support_agent_link_issue"),
+	("open_ticket", "support_agent_open_ticket"),
 	("hand_off", "support_agent_handoff"),
 	(
 		"report_incident_candidate",
@@ -301,16 +303,20 @@ pub fn definitions() -> Value {
 		tool(
 			"read_spark",
 			"Analyse a spark profiler link (spark.lucko.me, spark-usercontent.lucko.me, \
-			 or bytebin.lucko.me). Use it on any FPS, lag, stutter or TPS ticket that \
-			 has a spark link, before asking for anything else. Returns the platform, \
+			 or bytebin.lucko.me) or a .sparkprofile file on this ticket. Use it on any \
+			 FPS, lag, stutter or TPS ticket that has one, before asking for anything \
+			 else. Give url or attachment_id. Returns the platform, \
 			 mods, system and JVM flags, the render or server thread's top frames, cost \
 			 per mod, render passes, whether the capture was taken in the main menu or \
 			 lobby instead of in a world, and known problems such as a mod's \
 			 optimisation turned off by another mod (PASS-THROUGH). The figures are \
 			 evidence for you, not text to paste to the player.",
 			object(
-				&json!({"url": {"type": "string", "description": "The spark link, such as https://spark.lucko.me/AbCd1234."}}),
-				&["url"]
+				&json!({
+					"url": {"type": "string", "description": "The spark link, such as https://spark.lucko.me/AbCd1234."},
+					"attachment_id": {"type": "string", "description": "The id of a .sparkprofile file from <attachments>."}
+				}),
+				&[]
 			)
 		),
 		tool(
@@ -447,7 +453,7 @@ pub fn definitions() -> Value {
 			object(
 				&json!({
 					"agent_notes": {"type": "string", "description": "Your notes, at most 40 lines, in English. Replaces the old notes."},
-					"subject": {"type": "string", "maxLength": 60, "description": "A new ticket title, only when <subject> doesn't say what the problem is. English, one line, no player names."},
+					"subject": {"type": "string", "maxLength": 60, "description": "A specific ticket title. Set it once the problem is clear, unless <subject> is already that specific: what goes wrong, and when or on which version. English, one line, no player names. Ignored when staff set the title."},
 					"category": {"type": "string", "description": "crash, bug, performance, how_to, cosmetics_store, account, feature_request, partnership, appeal or other."},
 					"project_ids": {"type": "array", "items": {"type": "string"}},
 					"tags": {"type": "array", "items": {"type": "string"}},
@@ -590,6 +596,17 @@ pub fn definitions() -> Value {
 			)
 		),
 		tool(
+			"open_ticket",
+			"Open another ticket for this player, only when they asked for one for a \
+			 different problem. It starts with a copy of their message, both tickets \
+			 show the other's number, and the player's ticket limits apply. Files stay \
+			 on this ticket.",
+			object(
+				&json!({"message_id": {"type": "integer", "description": "The id of the player's message that describes the other problem, from <messages>."}}),
+				&["message_id"]
+			)
+		),
+		tool(
 			"hand_off",
 			"Hand the ticket to a person. The summary is the handoff note in English \
 			 with Problem, Tried so far, Evidence, Likely cause and Player was told.",
@@ -698,6 +715,7 @@ pub fn label(name: &str, input: &Value) -> String {
 		"update_ticket" => "Updating the ticket".to_owned(),
 		"request_files" => "Requesting files".to_owned(),
 		"file_issue" => format!("Filing an issue in {}", field("repo")),
+		"open_ticket" => "Opening a new ticket".to_owned(),
 		"hand_off" => "Handing the ticket to a person".to_owned(),
 		USE_OPUS => "Moving to Opus".to_owned(),
 		other => format!("Using {}", other.replace('_', " ")),
@@ -877,6 +895,13 @@ pub fn route(name: &str, input: &Value, ticket_id: Uuid, turn_id: Uuid) -> Optio
 			pick(input, &["issue_id", "repo", "number", "key"]),
 			Kind::Write,
 		),
+		"open_ticket" => ticket_write(
+			"support_agent_open_ticket",
+			ticket_id,
+			turn_id,
+			pick(input, &["message_id"]),
+			Kind::Write,
+		),
 		"hand_off" => ticket_write(
 			"support_agent_handoff",
 			ticket_id,
@@ -923,6 +948,18 @@ mod tests {
 		let input = json!({ "content": "[here](https://www.intel.com/x)", "links": links });
 		let route = route("reply", &input, Uuid::nil(), Uuid::nil());
 		assert_eq!(route.map(|route| route.arguments["body"]["links"].clone()), Some(links));
+	}
+
+	#[test]
+	fn a_new_ticket_opens_from_a_message_on_this_ticket() {
+		let (ticket, turn) = (Uuid::now_v7(), Uuid::now_v7());
+		let route = route("open_ticket", &json!({ "message_id": 7 }), ticket, turn)
+			.expect("open_ticket has a route");
+		assert_eq!(route.tool, "support_agent_open_ticket");
+		assert_eq!(
+			route.arguments,
+			json!({ "id": ticket, "body": { "message_id": 7, "turn_id": turn } })
+		);
 	}
 
 	#[test]

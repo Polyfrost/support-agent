@@ -451,7 +451,7 @@ async fn video_frames(bytes: &[u8]) -> Vec<Image> {
 	frames
 }
 
-async fn download(http: &Client, url: &str, cap: usize) -> Result<Vec<u8>, String> {
+pub async fn download(http: &Client, url: &str, cap: usize) -> Result<Vec<u8>, String> {
 	let url = Url::parse(url).map_err(|_| "the media link isn't a URL".to_owned())?;
 	let host = url.host_str().map(str::to_owned);
 	let response = http
