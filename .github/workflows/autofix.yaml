@@ -1,0 +1,180 @@
+name: Autofix
+
+on:
+    workflow_dispatch:
+        inputs:
+            repo:
+                description: Repo name, for example VanillaHUD. Leave both empty to take the next issue
+                required: false
+            issue:
+                description: Issue number
+                required: false
+            note:
+                description: What the fix should look at or avoid
+                required: false
+    schedule:
+        - cron: "17 */3 * * *"
+
+permissions:
+    contents: read
+
+concurrency:
+    group: autofix
+
+jobs:
+    pick:
+        if: github.event_name == 'workflow_dispatch' || vars.AUTOFIX_ENABLED == 'true'
+        runs-on: ubuntu-latest
+        environment: autofix
+        timeout-minutes: 10
+        outputs:
+            repo: ${{ steps.pick.outputs.repo }}
+            issue: ${{ steps.pick.outputs.issue }}
+        steps:
+            - id: ready
+              env:
+                  CPA_URL: ${{ secrets.AUTOFIX_CPA_URL }}
+                  CPA_KEY: ${{ secrets.AUTOFIX_CPA_KEY }}
+                  APP_ID: ${{ vars.AUTOFIX_APP_ID }}
+                  APP_KEY: ${{ secrets.AUTOFIX_APP_KEY }}
+              run: |
+                  for name in CPA_URL CPA_KEY APP_ID APP_KEY; do
+                    if [ -z "${!name}" ]; then
+                      echo "::notice::Autofix is not set up yet: AUTOFIX_$name is missing. See autofix/README.md."
+                      exit 0
+                    fi
+                  done
+                  echo "yes=true" >> "$GITHUB_OUTPUT"
+
+            - if: steps.ready.outputs.yes
+              uses: actions/checkout@v4
+              with:
+                  persist-credentials: false
+
+            - if: steps.ready.outputs.yes
+              id: app
+              uses: actions/create-github-app-token@v2
+              with:
+                  app-id: ${{ vars.AUTOFIX_APP_ID }}
+                  private-key: ${{ secrets.AUTOFIX_APP_KEY }}
+                  owner: Polyfrost
+                  permission-issues: write
+                  permission-pull-requests: read
+
+            - if: steps.ready.outputs.yes
+              id: pick
+              env:
+                  GH_TOKEN: ${{ steps.app.outputs.token }}
+                  REPO: ${{ inputs.repo }}
+                  ISSUE: ${{ inputs.issue }}
+              run: python3 autofix/autofix.py pick
+
+            - if: steps.pick.outputs.issue
+              uses: actions/upload-artifact@v4
+              with:
+                  name: issue
+                  path: issue.json
+
+    fix:
+        needs: pick
+        if: needs.pick.outputs.issue
+        runs-on: ubuntu-latest
+        environment: autofix
+        timeout-minutes: 350
+        steps:
+            - uses: actions/checkout@v4
+              with:
+                  persist-credentials: false
+
+            - uses: actions/download-artifact@v4
+              with:
+                  name: issue
+
+            - uses: actions/setup-java@v4
+              with:
+                  distribution: temurin
+                  java-version: |
+                      21
+                      25
+
+            - run: npm install -g @anthropic-ai/claude-code@2.1.358
+
+            # The token here only reads public data. The key reaches the model's process and nothing else.
+            - env:
+                  GH_TOKEN: ${{ github.token }}
+                  NOTE: ${{ inputs.note }}
+                  AUTOFIX_CPA_URL: ${{ secrets.AUTOFIX_CPA_URL }}
+                  AUTOFIX_CPA_KEY: ${{ secrets.AUTOFIX_CPA_KEY }}
+                  AUTOFIX_MODEL: ${{ vars.AUTOFIX_MODEL || 'claude-opus-5-6' }}
+                  AUTOFIX_REVIEW_MODEL: ${{ vars.AUTOFIX_REVIEW_MODEL || 'gpt-6.2-sol' }}
+              run: python3 -u autofix/autofix.py fix
+
+            - uses: actions/upload-artifact@v4
+              with:
+                  name: result
+                  path: result.json
+
+    publish:
+        needs: [pick, fix]
+        if: always() && needs.pick.outputs.issue
+        runs-on: ubuntu-latest
+        environment: autofix
+        timeout-minutes: 15
+        outputs:
+            url: ${{ steps.publish.outputs.url }}
+        steps:
+            - uses: actions/checkout@v4
+              with:
+                  persist-credentials: false
+
+            - uses: actions/download-artifact@v4
+              with:
+                  merge-multiple: true
+
+            - id: app
+              uses: actions/create-github-app-token@v2
+              with:
+                  app-id: ${{ vars.AUTOFIX_APP_ID }}
+                  private-key: ${{ secrets.AUTOFIX_APP_KEY }}
+                  owner: Polyfrost
+                  repositories: ${{ needs.pick.outputs.repo }}
+                  permission-contents: write
+                  permission-issues: write
+                  permission-pull-requests: write
+
+            - id: publish
+              env:
+                  GH_TOKEN: ${{ steps.app.outputs.token }}
+                  BOT_NAME: ${{ steps.app.outputs.app-slug }}[bot]
+                  BOT_EMAIL: ${{ steps.app.outputs.app-slug }}[bot]@users.noreply.github.com
+              run: python3 autofix/autofix.py publish
+
+    # The repo's own checks build and start every version. The pull request stays a draft until they pass.
+    ready:
+        needs: [pick, publish]
+        if: always() && needs.publish.outputs.url
+        runs-on: ubuntu-latest
+        environment: autofix
+        timeout-minutes: 240
+        env:
+            URL: ${{ needs.publish.outputs.url }}
+        steps:
+            - env:
+                  GH_TOKEN: ${{ github.token }}
+              run: |
+                  sleep 180
+                  gh pr checks "$URL" --watch --interval 60 > /dev/null
+
+            - id: app
+              uses: actions/create-github-app-token@v2
+              with:
+                  app-id: ${{ vars.AUTOFIX_APP_ID }}
+                  private-key: ${{ secrets.AUTOFIX_APP_KEY }}
+                  owner: Polyfrost
+                  repositories: ${{ needs.pick.outputs.repo }}
+                  permission-contents: write
+                  permission-pull-requests: write
+
+            - env:
+                  GH_TOKEN: ${{ steps.app.outputs.token }}
+              run: gh pr ready "$URL"
