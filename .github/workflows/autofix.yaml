@@ -44,6 +44,10 @@ jobs:
                       exit 0
                     fi
                   done
+                  if ! curl -sf -o /dev/null --max-time 60 -H "Authorization: Bearer $CPA_KEY" "${CPA_URL%/}/v1/models"; then
+                    echo "::error::CLIProxyAPI is down or refused the key, so no issue was claimed."
+                    exit 1
+                  fi
                   echo "yes=true" >> "$GITHUB_OUTPUT"
 
             - if: steps.ready.outputs.yes

@@ -14,12 +14,12 @@ The model can only read and edit files in a checkout. Builds run in a container 
 
 ## Repos it leaves alone
 
-The list covers about half of the open bot issues. The rest needs a person or another tool:
+The list covers about 40% of the open bot issues. The rest needs a person or another tool:
 
 - DataStorageV2: the issue is about a bundled mod, and the cause is mostly in that mod's repo.
 - OneLauncher: not a Gradle build, so the sandbox can't build a fix.
 - Keyframe: has no checks that would test the fix.
-- Polydium-Legacy: its open issues are Vulkan speed and glitches on certain graphics cards, which the code alone can't prove.
+- Polydium-Legacy: its open issues are mostly Vulkan speed and glitches on certain graphics cards, which the code alone can't prove. They also lack the `support` label.
 - ForgeCompat: its bugs depend on other people's jars, which the sandbox doesn't have.
 
 ## Setup
