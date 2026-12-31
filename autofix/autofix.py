@@ -320,12 +320,14 @@ You can only read and search{" and edit files in the repo" if write else ""}. Yo
         name = "autofix-build"
         # the runner's JDKs link to a certificate file outside their own folder
         certificates = (Path(os.environ["JAVA_HOME_25_X64"]) / "lib/security/cacerts").resolve()
+        # two workers: compiling more versions at once can use up the runner's 16 GB
         cmd = ["docker", "run", "--rm", "--name", name, "--user", f"{os.getuid()}:{os.getgid()}", "--cap-drop=ALL",
                "--security-opt=no-new-privileges", "-v", f"{self.build_dir}:/src", "-v", f"{self.gradle}:/home/build",
                "-v", f"{os.environ['JAVA_HOME_21_X64']}:/jdk21:ro", "-v", f"{os.environ['JAVA_HOME_25_X64']}:/jdk25:ro",
                "-v", f"{certificates}:{certificates}:ro",
                "-e", "HOME=/home/build", "-e", "GRADLE_USER_HOME=/home/build/.gradle", "-e", "JAVA_HOME=/jdk25", "-w", "/src",
-               "buildpack-deps:24.04-scm", "bash", "./gradlew", "--no-daemon", "--continue", "--console=plain",
+               "buildpack-deps:24.04-scm", "bash", "./gradlew", "--no-daemon", "--continue", "--max-workers=2",
+               "--console=plain",
                "-Porg.gradle.java.installations.paths=/jdk21,/jdk25", *tasks]
         try:
             p = subprocess.run(cmd, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=minutes * 60,

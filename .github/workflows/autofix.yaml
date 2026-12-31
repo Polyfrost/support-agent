@@ -171,6 +171,7 @@ jobs:
                     exit 1
                   fi
 
+            # GitHub doesn't let an app mark a pull request ready without contents: write
             - id: app
               uses: actions/create-github-app-token@v2
               with:
