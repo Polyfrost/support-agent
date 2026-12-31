@@ -114,6 +114,7 @@ const KB_CUT_NOTE: &str = "[The rest is cut. Read the whole article with read_ar
 const FILE_BUG: &str = "file_bug";
 const FILING_ONLY: &str = "Not done: staff have this ticket. This turn can only read, \
                            file or link the bug, save findings and leave a note.";
+const FILING_OVER: &str = "Not done: this turn already tried to file or link the bug.";
 const FILE_NOW_NOTE: &str = "Stop looking things up. File or link the bug now if you have \
                              enough and already checked for a duplicate, or leave a \
                              one-line note on what is missing.";
@@ -1307,6 +1308,11 @@ impl Turn<'_> {
 		})
 	}
 
+	/// One try per turn: a failed one may still have left a draft or an issue.
+	const fn filing_over(&self) -> bool {
+		self.filing && (self.filed || self.filing_failed)
+	}
+
 	/// These notes ask for a reply, which a filing turn can't send.
 	fn stop_note(&self, note: &'static str) -> &'static str {
 		if self.filing { FILE_NOW_NOTE } else { note }
@@ -1352,6 +1358,9 @@ impl Turn<'_> {
 		let input = block.get("input").cloned().unwrap_or_else(|| json!({}));
 		if self.filing && !tools::allowed_when_filing(&name) {
 			return Ok(tool_result(&id, FILING_ONLY, true));
+		}
+		if self.filing_over() && files_bug(block) {
+			return Ok(tool_result(&id, FILING_OVER, true));
 		}
 		if name == USE_OPUS {
 			self.progress.tool(&tools::label(&name, &input));
@@ -1644,7 +1653,7 @@ impl Turn<'_> {
 						)
 					}) && results.iter().all(|result| !is_set(result, "is_error"));
 			messages.push(json!({ "role": "user", "content": results }));
-			if self.handed || wrapped_up || (self.filing && self.filed) {
+			if self.handed || wrapped_up || self.filing_over() {
 				break;
 			}
 		}
@@ -2021,9 +2030,10 @@ pub async fn run(
 			.remember(&turn.key_ref, model, body, started_at);
 	}
 	match result {
-		Ok(_) if turn.filing && turn.filing_failed && !turn.filed => {
-			tracing::warn!(ticket = %ticket_id, "the bug couldn't be filed");
-			turn.end_outside_breaker("The bug couldn't be filed.").await;
+		Ok(_) if turn.filing && !turn.filed && (turn.filing_failed || !turn.wrote) => {
+			tracing::warn!(ticket = %ticket_id, "the filing turn left no issue, link or note");
+			turn.end_outside_breaker("The turn left no issue, link or note.")
+				.await;
 			Disposition::Drop
 		}
 		Ok(outcome) => {
@@ -2438,7 +2448,8 @@ mod tests {
 		}
 	}
 
-	/// Calls these tools one step at a time, then stops. A step named `refuse` or
+	/// Calls these tools one step at a time, then stops. `+` puts several in one
+	/// step. A step named `refuse` or
 	/// `fail` is the model refusing or failing.
 	struct Steps {
 		names: &'static [&'static str],
@@ -2466,9 +2477,12 @@ mod tests {
 				Some(&"refuse") => message.stop_reason = Some("refusal".to_owned()),
 				Some(name) => {
 					message.stop_reason = Some("tool_use".to_owned());
-					message.content = vec![
-						json!({ "type": "tool_use", "id": "x", "name": name, "input": { "q": "x" } }),
-					];
+					message.content = name
+						.split('+')
+						.map(|name| {
+							json!({ "type": "tool_use", "id": "x", "name": name, "input": { "q": "x" } })
+						})
+						.collect();
 				}
 			}
 			bodies.push(body.clone());
@@ -2484,8 +2498,12 @@ mod tests {
 	}
 
 	impl Ran {
+		fn count(&self, name: &str) -> usize {
+			self.called.iter().filter(|called| *called == name).count()
+		}
+
 		fn called(&self, name: &str) -> bool {
-			self.called.iter().any(|called| called == name)
+			self.count(name) > 0
 		}
 	}
 
@@ -2633,8 +2651,10 @@ mod tests {
 				&["search_issues"],
 				Some(("get_support_agent_ticket", 500, "internal")),
 			),
+			(&["search_issues"], None),
+			(&["add_note"], Some(("support_agent_note", 500, "internal"))),
 			(
-				&["file_issue"],
+				&["file_issue+file_issue"],
 				Some(("support_agent_file_issue", 502, "github_unavailable")),
 			),
 		] {
@@ -2643,16 +2663,19 @@ mod tests {
 			assert_eq!(ran.ended[0]["outcome"], "error", "{names:?}");
 			assert_eq!(ran.ended[0]["skip_breaker"], true, "{names:?}");
 			assert!(!ran.called("support_agent_handoff"), "{names:?}");
+			assert!(ran.count("support_agent_file_issue") <= 1, "{names:?}");
 		}
 		let recorded = desk_turn(
 			staff_ticket(),
-			&["file_issue", "file_issue"],
+			&["file_issue+link_issue+file_issue", "file_issue"],
 			100_000,
 			Some(("support_agent_file_issue", 500, "filed_not_recorded")),
 		)
 		.await;
+		assert!(!recorded.called("support_agent_link_issue"));
 		assert_eq!(recorded.ended[0]["outcome"], "noted");
 		assert_eq!(recorded.bodies.len(), 1);
+		assert_eq!(recorded.count("support_agent_file_issue"), 1);
 	}
 
 	#[tokio::test]

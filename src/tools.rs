@@ -581,8 +581,8 @@ pub fn definitions() -> Value {
 		tool(
 			"file_issue",
 			"File a bug as a GitHub issue in a project's repo. Issues are public: no \
-			 names, IDs, server addresses or chat lines, and quote logs only from the \
-			 redacted text. Write in English and describe the problem without proposing \
+			 names, IDs, server addresses, chat lines or links to profiles, logs or \
+			 attachments, and quote logs only from the redacted text. Write in English and describe the problem without proposing \
 			 a fix. Once it's filed, that problem is done as bug_filed; a draft isn't \
 			 filed yet.",
 			object(
