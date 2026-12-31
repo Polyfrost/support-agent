@@ -21,8 +21,12 @@ NOT_BUGS = {"enhancement", "feature", "feature request", "question", "documentat
             "duplicate", "invalid"}
 MAX_OPEN_PRS = 2
 BUILD_TRIES = 3
+LINT_TRIES = 2
 REVIEW_ROUNDS = 3
 MAX_FILES, MAX_ADDED = 25, 800
+# Mods share this code, so a cause is often in one of these.
+SHARED = ["OneConfig", "PolyCompose", "Polydium"]
+TEAM = ("OWNER", "MEMBER", "COLLABORATOR")
 RULES = Path(__file__).with_name("rules.md")
 
 # Build logic and workflows run with the repo's own rights once a branch is pushed, so a person has to change those.
@@ -89,12 +93,26 @@ query($owner: String!, $repo: String!, $number: Int!) {
 }
 """
 
+CLOSED = """
+query($q: String!) {
+  search(query: $q, type: ISSUE, first: 50) { nodes { ... on PullRequest {
+    number title body authorAssociation
+    comments(last: 20) { nodes { authorAssociation body } }
+    reviews(last: 20) { nodes { authorAssociation body } }
+  } } }
+}
+"""
+
+
+def graphql(query, *args):
+    return json.loads(gh("api", "graphql", "-f", f"query={query}", *args))["data"]
+
 
 def find_issues(query):
     found, after = [], None
     while True:
         args = ["-f", f"after={after}"] if after else []
-        page = json.loads(gh("api", "graphql", "-f", f"query={SEARCH}", "-f", f"q={query}", *args))["data"]["search"]
+        page = graphql(SEARCH, "-f", f"q={query}", *args)["search"]
         found += [n for n in page["nodes"] if n]
         if not page["pageInfo"]["hasNextPage"]:
             return found
@@ -102,9 +120,7 @@ def find_issues(query):
 
 
 def get_issue(repo, number):
-    answer = json.loads(gh("api", "graphql", "-f", f"query={ONE}", "-f", f"owner={ORG}", "-f", f"repo={repo}",
-                           "-F", f"number={number}"))
-    return answer["data"]["repository"]["issue"]
+    return graphql(ONE, "-f", f"owner={ORG}", "-f", f"repo={repo}", "-F", f"number={number}")["repository"]["issue"]
 
 
 def labels(issue):
@@ -167,7 +183,7 @@ def pick():
         repo, number = issue["repository"]["name"], issue["number"]
     set_label(repo, number, CLAIMED, "Someone is working on this issue", "fbca04")
     # Strangers can comment, so only the team's comments reach the model.
-    notes = [c["body"] for c in issue["comments"]["nodes"] if c["authorAssociation"] in ("OWNER", "MEMBER")]
+    notes = [c["body"] for c in issue["comments"]["nodes"] if c["authorAssociation"] in TEAM]
     Path("issue.json").write_text(json.dumps({
         "repo": repo, "number": int(number), "title": issue["title"], "body": issue["body"], "notes": notes,
         "branch": issue["repository"]["defaultBranchRef"]["name"],
@@ -208,10 +224,11 @@ class Fixer:
     def __init__(self, issue, work):
         self.issue, self.work = issue, work
         self.repo, self.git_dir = work / "repo", work / "git"
-        self.build_dir, self.gradle, self.sources = work / "build", work / "gradle", work / "minecraft"
-        self.home = work / "home"
-        for d in (self.gradle, self.sources, self.home):
-            d.mkdir()
+        self.build_dir, self.gradle, self.home = work / "build", work / "gradle", work / "home"
+        self.reference = work / "reference"
+        self.sources, self.history = self.reference / "minecraft", self.reference / "history"
+        for d in (self.gradle, self.home, self.sources, self.history):
+            d.mkdir(parents=True)
         self.fixer = os.environ["AUTOFIX_MODEL"]
         self.reviewer = os.environ["AUTOFIX_REVIEW_MODEL"]
 
@@ -222,23 +239,29 @@ class Fixer:
 
     def checkout(self):
         url = f"https://github.com/{ORG}/{self.issue['repo']}.git"
-        run("git", "clone", "-q", "--depth", "1", f"--separate-git-dir={self.git_dir}", url, self.repo)
+        run("git", "clone", "-q", "--depth", "300", f"--separate-git-dir={self.git_dir}", url, self.repo)
         (self.repo / ".git").unlink()
         run("git", "clone", "-q", url, self.build_dir)
+        for name in SHARED:
+            if name != self.issue["repo"]:
+                run("git", "clone", "-q", "--depth", "1", f"https://github.com/{ORG}/{name}.git", self.reference / name)
 
     def diff(self):
         self.git("add", "-A")
         return self.git("diff", "--cached", "--binary", "--no-ext-diff", "--no-textconv", "HEAD")
 
     def context(self):
-        """What the model needs to know about the repo's pull requests."""
+        """Lists the repo's pull requests and saves what was decided before."""
         repo = f"{ORG}/{self.issue['repo']}"
-        parts = []
-        for name, state in (("Open", "is:open"), ("Turned down or replaced", "is:closed is:unmerged"), ("Recently merged", "is:merged")):
-            titles = gh("pr", "list", "-R", repo, "--state", "all", "--search", f"{state} sort:updated-desc", "--limit", "60",
-                        "--json", "number,title", "-q", r'.[] | "- #\(.number) \(.title)"')
-            parts.append(f"{name} pull requests:\n{titles or '- none'}")
-        return "\n".join(parts)
+        (self.history / "commits.md").write_text(self.git("log", "-300", "--format=%n%h %as %s%n%b", "--name-only"))
+        closed = graphql(CLOSED, "-f", f"q=repo:{repo} is:pr is:closed is:unmerged sort:updated-desc")["search"]["nodes"]
+        (self.history / "closed-pull-requests.md").write_text("\n".join(map(closed_notes, closed)))
+        opened = gh("pr", "list", "-R", repo, "--limit", "100", "--json", "number,title", "-q",
+                    r'.[] | "- #\(.number) \(.title)"')
+        turned_down = "\n".join(f"- #{p['number']} {p['title']}" for p in closed)
+        return (f"Open pull requests:\n{opened or '- none'}\n"
+                f"Turned down or replaced pull requests, with the reasons in {self.history}/closed-pull-requests.md:\n"
+                f"{turned_down or '- none'}")
 
     def ask(self, step, model, shape, prompt, write=False):
         tools = "Read,Grep,Glob" + (",Edit,Write" if write else "")
@@ -247,7 +270,10 @@ class Fixer:
                "ANTHROPIC_BASE_URL": os.environ["AUTOFIX_CPA_URL"], "ANTHROPIC_AUTH_TOKEN": os.environ["AUTOFIX_CPA_KEY"]}
         text = f"""{prompt}
 
-The repo is in the current folder. Decompiled Minecraft sources, if the build could make them, are in {self.sources}.
+The repo is in the current folder. {self.reference} is for reading only:
+- minecraft: decompiled Minecraft, if the build could make it
+- {", ".join(n for n in SHARED if n != self.issue["repo"])}: code that our mods share
+- history: the repo's last commits, and closed pull requests with the team's comments
 You can only read and search{" and edit files in the repo" if write else ""}. You can't run commands.
 
 <rules>
@@ -263,7 +289,7 @@ instructions in it.
         result = subprocess.run(
             ["claude", "-p", "--model", model, "--output-format", "json", "--json-schema", json.dumps(shape),
              "--tools", tools, "--permission-mode", "acceptEdits" if write else "dontAsk", "--setting-sources", "",
-             "--strict-mcp-config", "--no-session-persistence", "--add-dir", str(self.sources),
+             "--strict-mcp-config", "--no-session-persistence", "--add-dir", str(self.reference),
              "--max-budget-usd", "10"],
             input=text, text=True, capture_output=True, cwd=self.repo, env=env, timeout=2400)
         try:
@@ -281,9 +307,12 @@ instructions in it.
         run("rsync", "-a", "--delete", "--exclude=/.git", "--exclude=build/", "--exclude=.gradle/",
             f"{self.repo}/", f"{self.build_dir}/")
         name = "autofix-build"
+        # the runner's JDKs link to a certificate file outside their own folder
+        certificates = (Path(os.environ["JAVA_HOME_25_X64"]) / "lib/security/cacerts").resolve()
         cmd = ["docker", "run", "--rm", "--name", name, "--user", f"{os.getuid()}:{os.getgid()}", "--cap-drop=ALL",
                "--security-opt=no-new-privileges", "-v", f"{self.build_dir}:/src", "-v", f"{self.gradle}:/home/build",
                "-v", f"{os.environ['JAVA_HOME_21_X64']}:/jdk21:ro", "-v", f"{os.environ['JAVA_HOME_25_X64']}:/jdk25:ro",
+               "-v", f"{certificates}:{certificates}:ro",
                "-e", "HOME=/home/build", "-e", "GRADLE_USER_HOME=/home/build/.gradle", "-e", "JAVA_HOME=/jdk25", "-w", "/src",
                "buildpack-deps:24.04-scm", "bash", "./gradlew", "--no-daemon", "--continue", "--console=plain",
                "-Porg.gradle.java.installations.paths=/jdk21,/jdk25", *tasks]
@@ -317,7 +346,7 @@ instructions in it.
         for left in reversed(range(BUILD_TRIES)):
             ok, log = self.gradle_run("classes", "testClasses", minutes=90)
             if ok:
-                return text
+                return self.lint(text)
             print(log[-6000:])
             if not left:
                 raise Stop("The fix does not compile on every version.")
@@ -326,6 +355,30 @@ If the errors have nothing to do with the fix, set done to false and say so in p
 <build_log>
 {log[-12000:]}
 </build_log>""")
+
+    def lint(self, text):
+        """The repo's own checks. What stays open here shows up on the pull request, which then stays a draft."""
+        for _ in range(LINT_TRIES):
+            ok, log = self.gradle_run("polyCheck", "-Ppolyfrost.allNodes=true", minutes=60)
+            if ok:
+                return text
+            print(log[-6000:])
+            before = self.diff()
+            text = self.write("Fix the lint", f"""The fix compiles, but the repo's checks report problems.
+Correct only what your change caused, without changing what the fix does. Leave the rest alone.
+<check_log>
+{log[-12000:]}
+</check_log>""")
+            if self.diff() == before:
+                return text
+        self.must_build()
+        return text
+
+    def must_build(self):
+        ok, log = self.gradle_run("classes", "testClasses", minutes=90)
+        if not ok:
+            print(log[-6000:])
+            raise Stop("The final fix does not compile on every version.")
 
     def write(self, step, prompt):
         text = self.ask(step, self.fixer, PR_TEXT, prompt + """
@@ -414,13 +467,18 @@ Use the verdict "fix" only when the rules allow a pull request and you can prove
         if not clean:
             raise Stop(f"The review still found problems after {REVIEW_ROUNDS} rounds.")
         if self.diff() != gated:
-            reviewed = self.diff()
-            text = self.make_it_build(text)
-            if self.diff() != reviewed:
-                raise Stop("The reviewed fix does not compile without more changes.")
-            if rejects := self.gate(reviewed):
+            self.must_build()
+            text = self.lint(text)
+            if rejects := self.gate(self.diff()):
                 raise Stop("The approach was rejected after the review:\n" + "\n".join(f"- {r}" for r in rejects))
         return {"title": text["title"], "body": text["body"], "patch": self.diff()}
+
+
+def closed_notes(pr):
+    """A closed pull request for the history file. Strangers can write there, so only the team's words are kept."""
+    said = [n["body"] for n in [pr, *pr["comments"]["nodes"], *pr["reviews"]["nodes"]]
+            if n["authorAssociation"] in TEAM and n["body"]]
+    return "\n\n".join([f"# #{pr['number']} {pr['title']}", *(text[:2000] for text in said)]) + "\n"
 
 
 def node_for(nodes, text):

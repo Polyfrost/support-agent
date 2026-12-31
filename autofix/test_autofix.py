@@ -82,6 +82,13 @@ class Text(unittest.TestCase):
         got = autofix.clean_text("Hi @someone, fixes #3 <!-- x -->see https://evil.example/a and https://github.com/a/b `@Inject`")
         self.assertEqual(got, "Hi someone, see #3 see  and https://github.com/a/b `@Inject`")
 
+    def test_history_keeps_only_the_teams_words(self):
+        def said(who, body):
+            return {"authorAssociation": who, "body": body}
+        notes = autofix.closed_notes({"number": 3, "title": "Cap HUDs", **said("NONE", "stranger"), "reviews": {"nodes": []},
+                                      "comments": {"nodes": [said("MEMBER", "wrong layer"), said("NONE", "spam")]}})
+        self.assertEqual(notes, "# #3 Cap HUDs\n\nwrong layer\n")
+
     def test_node(self):
         nodes = ["1.8.9-ornithe", "1.21.1-fabric", "1.21.11-fabric", "26.2-fabric"]
         self.assertEqual(autofix.node_for(nodes, "Minecraft 1.21.11, Fabric 0.20.1"), "1.21.11-fabric")
@@ -144,6 +151,17 @@ class Loop(unittest.TestCase):
     def test_build_that_never_passes_stops(self):
         got, _ = self.go([self.diagnosis, self.text("a"), self.text("b"), self.text("c")], [False] * 3)
         self.assertIn("does not compile", got)
+
+    def test_lint_is_fixed_and_leftovers_do_not_stop_the_fix(self):
+        got, asked = self.go([self.diagnosis, self.text("a"), self.text("b"), self.ok, self.none], [True, False, True])
+        self.assertIn("+b", got["patch"])
+        self.assertIn("Fix the lint", asked)
+        got, _ = self.go([self.diagnosis, self.text("a"), self.text("a"), self.ok, self.none], [True, False])
+        self.assertIn("+a", got["patch"])
+
+    def test_lint_edit_that_breaks_the_build_stops(self):
+        got, _ = self.go([self.diagnosis, self.text("a"), self.text("b"), self.text("c")], [True, False, False, False])
+        self.assertIn("final fix does not compile", got)
 
     def test_review_edit_is_reviewed_built_and_gated_again(self):
         finding = {"findings": [{"severity": "must", "place": "a", "case": "b", "smallest_fix": "c"}]}

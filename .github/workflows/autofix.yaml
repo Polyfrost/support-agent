@@ -163,7 +163,11 @@ jobs:
                   GH_TOKEN: ${{ github.token }}
               run: |
                   sleep 180
-                  gh pr checks "$URL" --watch --interval 60 > /dev/null
+                  if ! gh pr checks "$URL" --watch --interval 60 > /dev/null; then
+                    echo "$URL stays a draft, its checks failed:" >> "$GITHUB_STEP_SUMMARY"
+                    gh pr checks "$URL" --json name,bucket,link -q '.[] | select(.bucket == "fail") | "- [\(.name)](\(.link))"' >> "$GITHUB_STEP_SUMMARY"
+                    exit 1
+                  fi
 
             - id: app
               uses: actions/create-github-app-token@v2

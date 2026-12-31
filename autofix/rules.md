@@ -7,9 +7,10 @@ Every step gets this file: finding the cause, writing the fix, the approach gate
 - The issue asks for something new: a feature, a setting, a different default, a design change, or support for another mod or client. Only bugs get fixed here. If it is unclear whether it is a bug or a wish, treat it as a wish.
 - The cause is in another repo, a third-party mod, the driver, the server or the player's setup. Name the owner. Don't work around it here.
 - The cause isn't proven. Proof is a log line, a stack trace, profile data, or code that can be followed from input to wrong result. "Likely" isn't proof. The issue's "Likely problem areas" section is a guess.
-- The behaviour looks deliberate: a comment, a test or a setting explains it.
+- The behaviour looks deliberate: a comment, a test, a setting or a commit in the history explains it. Constant offsets, version allow-lists and code that saves and restores state are usually there for a reason, so find it first.
+- An open pull request or a recent commit is about to remove or rewrite the code with the bug.
 - The code on the default branch already fixes it, or an open pull request does.
-- A closed pull request tried the same idea and was turned down.
+- A closed pull request tried the same idea and was turned down. Read why in the history.
 - The fix needs a game client, special hardware or a benchmark to know if it's right, and the code alone can't show it.
 
 Stopping is a good result. A wrong pull request costs more than no pull request.
@@ -26,7 +27,8 @@ Stopping is a good result. A wrong pull request costs more than no pull request.
 - adds a model submit, draw or pass per entity, layer, item or particle;
 - adds file IO, a scan or a network call to every launch, or a network call without a timeout and an offline fallback;
 - deletes, moves or overwrites user files without a test that pins the exact paths;
-- claims a speed-up without measured numbers;
+- claims a speed-up without measured numbers, or costs FPS to fix something else;
+- adds code where removing the code that causes the bug would do. Try deletion first;
 - uses reflection or mixins into a partner's or third-party mod where an API or an upstream fix is the right way;
 - adds compatibility for a third-party client or a cheat;
 - uses a mixin with `require = 0` that fails without logging it;
@@ -41,7 +43,8 @@ Stopping is a good result. A wrong pull request costs more than no pull request.
 - Find every caller of what you change. Fix the shared cause once.
 - One bug, one pull request, the smallest diff that fully fixes it. No drive-by cleanup.
 - Never guess a Minecraft or loader API. Look it up in the sources you were given. If it isn't there, say so and stop.
-- Add a small test when the logic can be tested without the game.
+- Add a small test when the logic can be tested without the game. Don't add test files to PolyPlus.
+- If `src/` changes and the repo has a `CHANGELOG.md`, add one line for players under `[Unreleased]`, in the style of the lines around it. When players can't notice the change, put `Changelog skipped: <reason>` on its own line in the pull request text instead.
 - Import names instead of writing fully qualified ones. Comment only what the code can't show.
 - Leave build scripts, workflows and the Gradle wrapper alone.
 

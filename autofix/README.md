@@ -5,12 +5,20 @@ Takes a bug the support bot filed and turns it into a pull request that a person
 One run handles one issue:
 
 1. **Pick.** Open issues by `polyfrost-bot-bot` with `bug` and `support`, in the repos listed in `autofix.py`. It skips issues that are assigned, labelled `reviewing` or as a feature, or already have a pull request. Crashes go first. It adds `reviewing` so nobody works on the same bug.
-2. **Fix.** The model finds the cause and stops if it's a feature, not ours or not proven. Otherwise it writes the fix, which has to compile on every version. A fresh model session judges the approach against [`rules.md`](rules.md), and a different model reviews the code for up to three rounds.
-3. **Publish.** Opens a draft from `autofix/issue-<n>`. It becomes ready for review once the repo's own checks pass.
+2. **Fix.** The model finds the cause and stops if it's a feature, not ours or not proven. Otherwise it writes the fix, which has to compile on every version and goes through the repo's own `polyCheck`. A fresh model session judges the approach against [`rules.md`](rules.md), and a different model reviews the code for up to three rounds.
+3. **Publish.** Opens a draft from `autofix/issue-<n>`. It becomes ready for review once the repo's own checks pass. If they fail it stays a draft, and the run fails with links to them.
 
 When it stops, the issue gets `autofix-skipped` and the reason is in the run's summary. Remove the label to let it try again, or start a run for that issue with a note.
 
 The model can only read and edit files in a checkout. Builds run in a container without any keys, and the job that can push never runs the model or the repo's code. Changes to workflows, build scripts, the Gradle wrapper, binaries and translations are refused.
+
+## Repos it leaves alone
+
+The list covers about half of the open bot issues. The rest needs a person or another tool:
+
+- DataStorageV2: the issue is about a bundled mod, and the cause is mostly in that mod's repo.
+- OneLauncher: not a Gradle build, so the sandbox can't check a fix.
+- Keyframe: has no checks that would test the fix.
 
 ## Setup
 
