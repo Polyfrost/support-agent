@@ -265,6 +265,9 @@ fn is_balance(status: StatusCode, error: &ErrorDetail) -> bool {
 	status == StatusCode::PAYMENT_REQUIRED
 		|| error.kind == "billing_error"
 		|| code == Some(SPEND_LIMIT)
+		// Used-up prepaid credit is a plain 400, only its message says so.
+		|| (status == StatusCode::BAD_REQUEST
+			&& error.message.to_lowercase().contains("credit balance"))
 }
 
 /// The status an error in a stream would have had as a plain response.
@@ -464,11 +467,11 @@ mod tests {
 		time::Duration,
 	};
 
-	use reqwest::Client;
+	use reqwest::{Client, StatusCode};
 	use serde_json::json;
 	use tokio::time::Instant;
 
-	use super::{Anthropic, Secret};
+	use super::{Anthropic, ErrorDetail, Secret, is_balance};
 	use crate::stream::Step;
 
 	#[tokio::test]
@@ -524,5 +527,22 @@ mod tests {
 			.unwrap();
 		assert_eq!(message.content.len(), 1);
 		assert_eq!(server.join().unwrap(), "Look");
+	}
+
+	#[test]
+	fn used_up_credit_switches_keys() {
+		let error = |message: &str| ErrorDetail {
+			kind: "invalid_request_error".to_owned(),
+			message: message.to_owned(),
+			details: None,
+		};
+		assert!(is_balance(
+			StatusCode::BAD_REQUEST,
+			&error("Your credit balance is too low to access the Anthropic API.")
+		));
+		assert!(!is_balance(
+			StatusCode::BAD_REQUEST,
+			&error("messages: at least one message is required")
+		));
 	}
 }
