@@ -1521,7 +1521,8 @@ impl Turn<'_> {
 			Err(CallFailure::Tool(error)) => {
 				if files_bug(block) {
 					// The issue exists, so filing again would make a second one.
-					self.filed |= error.is(500, "filed_not_recorded");
+					self.filed |= error.is(500, "filed_not_recorded")
+						|| error.is(409, "already_filed");
 					self.filing_failed |= error.status >= 500;
 				}
 				Ok(tool_result(&id, &error.text, true))
@@ -1749,6 +1750,11 @@ impl Turn<'_> {
 				loaded.blocks,
 			)
 			.await?;
+		if self.filing && !self.filed && (self.filing_failed || !self.wrote) {
+			return Err(TurnError::Failed(
+				"the filing turn left no issue, link or note".to_owned(),
+			));
+		}
 		// Only after a finished turn, so a failed or stale one shows the media again.
 		if let Ok(mut seen) = agent.media_seen.lock() {
 			// shortcut: forgets everything at the cap, so old media can show once more.
@@ -2030,12 +2036,6 @@ pub async fn run(
 			.remember(&turn.key_ref, model, body, started_at);
 	}
 	match result {
-		Ok(_) if turn.filing && !turn.filed && (turn.filing_failed || !turn.wrote) => {
-			tracing::warn!(ticket = %ticket_id, "the filing turn left no issue, link or note");
-			turn.end_outside_breaker("The turn left no issue, link or note.")
-				.await;
-			Disposition::Drop
-		}
 		Ok(outcome) => {
 			tracing::info!(ticket = %ticket_id, outcome = outcome.as_str(), wrote = turn.wrote, "turn ended");
 			turn.end(outcome).await;
@@ -2676,6 +2676,14 @@ mod tests {
 		assert_eq!(recorded.ended[0]["outcome"], "noted");
 		assert_eq!(recorded.bodies.len(), 1);
 		assert_eq!(recorded.count("support_agent_file_issue"), 1);
+		let replayed = desk_turn(
+			staff_ticket(),
+			&["file_issue"],
+			100_000,
+			Some(("support_agent_file_issue", 409, "already_filed")),
+		)
+		.await;
+		assert_eq!(replayed.ended[0]["outcome"], "noted");
 	}
 
 	#[tokio::test]
