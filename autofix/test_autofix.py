@@ -90,9 +90,9 @@ class Text(unittest.TestCase):
         self.assertEqual(notes, "# #3 Cap HUDs\n\nwrong layer\n")
 
     def test_node(self):
-        nodes = ["1.8.9-ornithe", "1.21.1-fabric", "1.21.11-fabric", "26.2-fabric"]
-        self.assertEqual(autofix.node_for(nodes, "Minecraft 1.21.11, Fabric 0.20.1"), "1.21.11-fabric")
-        self.assertEqual(autofix.node_for(nodes, "no version"), "26.2-fabric")
+        nodes = [":minecraft:1.8.9-ornithe", ":minecraft:1.21.1-fabric", ":minecraft:1.21.11-fabric", ":minecraft:26.2-fabric"]
+        self.assertEqual(autofix.node_for(nodes, "Minecraft 1.21.11, Fabric 0.20.1"), ":minecraft:1.21.11-fabric")
+        self.assertEqual(autofix.node_for(nodes, "no version"), ":minecraft:26.2-fabric")
 
 
 class Loop(unittest.TestCase):

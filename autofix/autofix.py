@@ -251,13 +251,13 @@ class Fixer:
         return self.git("diff", "--cached", "--binary", "--no-ext-diff", "--no-textconv", "HEAD")
 
     def context(self):
-        """Lists the repo's pull requests and saves what was decided before."""
+        """Lists the repo's pull requests with their files and saves what was decided before."""
         repo = f"{ORG}/{self.issue['repo']}"
         (self.history / "commits.md").write_text(self.git("log", "-300", "--format=%n%h %as %s%n%b", "--name-only"))
         closed = graphql(CLOSED, "-f", f"q=repo:{repo} is:pr is:closed is:unmerged sort:updated-desc")["search"]["nodes"]
         (self.history / "closed-pull-requests.md").write_text("\n".join(map(closed_notes, closed)))
-        opened = gh("pr", "list", "-R", repo, "--limit", "100", "--json", "number,title", "-q",
-                    r'.[] | "- #\(.number) \(.title)"')
+        opened = gh("pr", "list", "-R", repo, "--limit", "200", "--json", "number,title,files", "-q",
+                    r'.[] | "- #\(.number) \(.title): \([.files[:8][].path] | join(", "))"')
         turned_down = "\n".join(f"- #{p['number']} {p['title']}" for p in closed)
         return (f"Open pull requests:\n{opened or '- none'}\n"
                 f"Turned down or replaced pull requests, with the reasons in {self.history}/closed-pull-requests.md:\n"
@@ -326,16 +326,13 @@ instructions in it.
 
     def unpack_sources(self):
         """Best effort: decompiled Minecraft for the version in the issue, so the model doesn't guess an API."""
-        ok, log = self.gradle_run("-q", "printVersions", minutes=30)
-        try:
-            nodes = json.loads(log.strip().splitlines()[-1]) if ok else []
-        except (ValueError, IndexError):
-            nodes = []
+        _, log = self.gradle_run("-q", "projects", minutes=30)
+        nodes = re.findall(r"Project '((?::\w+)*:[\d.]+-\w+)'", log)
         if not nodes:
             print(f"No version list, so no Minecraft sources:\n{log[-1500:]}")
             return
         node = node_for(nodes, self.issue["title"] + "\n" + (self.issue["body"] or ""))
-        ok, log = self.gradle_run(f":{node}:genSources", minutes=45)
+        ok, log = self.gradle_run(f"{node}:genSources", minutes=45)
         jars = [j for root in (self.gradle, self.build_dir) for j in root.rglob("*minecraft*sources*.jar") if j.is_file()]
         for jar in jars:
             with zipfile.ZipFile(jar) as z:
@@ -483,7 +480,7 @@ def closed_notes(pr):
 
 def node_for(nodes, text):
     """The build node for the first Minecraft version the issue names."""
-    versions = {n.rsplit("-", 1)[0]: n for n in reversed(nodes)}
+    versions = {re.split(r":|-", n)[-2]: n for n in reversed(nodes)}
     for version in re.findall(r"(?<![\d.])\d+\.\d+(?:\.\d+)?(?![\d.]*\d)", text):
         if version in versions:
             return versions[version]
