@@ -1721,6 +1721,7 @@ impl Turn<'_> {
 		let allowance =
 			MEDIA_TOKENS.min(self.budget_tokens.saturating_sub(self.used_tokens));
 		let turn_id = self.turn_id;
+		let mut media_late = false;
 		let (digests, articles, loaded) = join3(
 			Box::pin(self.digest_logs(&ticket)),
 			async {
@@ -1749,6 +1750,7 @@ impl Turn<'_> {
 			Ok(Err(_)) => return Err(TurnError::Stale),
 			Err(_) => {
 				tracing::info!(ticket = %self.ticket_id, "the player's media took too long, leaving it out");
+				media_late = true;
 				media::Loaded::default()
 			}
 		};
@@ -1764,10 +1766,10 @@ impl Turn<'_> {
 			.await?;
 		if self.filing
 			&& !self.filed
-			&& (self.filing_failed || self.search_down || !self.noted)
+			&& (self.filing_failed || self.search_down || media_late || !self.noted)
 		{
 			return Err(TurnError::Failed(
-				"the filing turn left no issue, link or note".to_owned(),
+				"the filing turn didn't get what it needed to file the bug".to_owned(),
 			));
 		}
 		// Only after a finished turn, so a failed or stale one shows the media again.
