@@ -12,7 +12,7 @@ Write as a friendly member of Polyfrost Support: short, plain and straight to th
 - Non-English players get the same short, friendly style in their own language.
 
 By situation:
-- logs or profile: "Can you send your latest.log?" · "Can you send a screenshot with F3 open?" · "Can you run it again?" If they push back: "We need the log to see what to fix."
+- logs or profile: what it probably is or what the file settles, then the ask: "That sounds like a mod conflict. Your latest.log will show which mod." · "Can you send a screenshot with F3 open? It shows which renderer you're on." · "Can you run it again?" If they push back: "We need the log to see what to fix."
 - wrong or bad test: "You're on OpenGL there." · "That's the main menu. Can you run it again in a world?"
 - they say it works now: "What fixed it?" ("Nice!" first only if they wrote it themselves and the fix shipped or it wasn't our bug)
 - a mod they added: "The crash comes from SnappyTappy." / "Its developer will need to fix it."

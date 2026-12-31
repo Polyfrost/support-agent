@@ -372,16 +372,21 @@ impl ReplayStub {
 					(uuid, file.kind.as_str(), file.id.clone())
 				})
 				.collect();
-			tickets.insert(id, ticket_json(id, index + 1, case, &files));
+			let mut ticket = ticket_json(id, index + 1, case, &files);
 			let said: String = case
 				.messages
 				.iter()
 				.map(|message| message.content.as_str())
 				.collect::<Vec<_>>()
 				.join("\n");
-			if let Some(reason) = guard.person(&said) {
-				person.insert(id, reason);
+			match guard.person(&said) {
+				Some("human") => ticket["asked_for_person"] = json!(true),
+				Some(reason) => {
+					person.insert(id, reason);
+				}
+				None => {}
 			}
+			tickets.insert(id, ticket);
 			ids.push((id, case.id.clone()));
 		}
 		let tools = BACKEND_TOOLS
@@ -786,9 +791,11 @@ impl Stub for ReplayStub {
 				Ok(json!({}))
 			}
 			PROGRESS => Ok(json!({})),
-			"support_agent_key_empty" => {
-				Err(failure(503, "eval_key_empty", "The eval key is out of credit"))
-			}
+			"support_agent_key_empty" => Err(failure(
+				503,
+				"eval_key_empty",
+				"The eval key is out of credit",
+			)),
 			"screen_support_agent_digest" => Ok(json!({
 				"clean": true,
 				"digest": body.get("text").cloned().unwrap_or(Value::Null)
@@ -909,5 +916,50 @@ impl Stub for ReplayStub {
 			self.reject(&arguments, error);
 		}
 		result
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use serde_json::json;
+
+	use super::{Library, ReplayStub};
+	use crate::{
+		anthropic::Model,
+		backend::Stub,
+		eval::{dataset::Case, guard::Guardrails},
+	};
+
+	#[test]
+	fn a_first_request_for_a_person_gets_one_turn() {
+		let cases: Vec<Case> = ["human", "human, I want a refund"]
+			.map(|said| {
+				serde_json::from_value(json!({
+					"id": said,
+					"created_at": "2026-01-01T00:00:00Z",
+					"source": "discord",
+					"category": "other",
+					"messages": [{ "content": said }],
+					"expected": { "root_cause": "unclear" }
+				}))
+				.unwrap()
+			})
+			.into();
+		let (stub, ids) = ReplayStub::new(
+			&cases,
+			Library::default(),
+			Guardrails::default(),
+			"test",
+			"test",
+			Model::Sonnet,
+		);
+		let start =
+			|at: usize| stub.call("start_support_agent_turn", json!({ "id": ids[at].0 }));
+		assert!(start(0).is_ok());
+		assert!(start(1).is_err());
+		let ticket = stub
+			.call("get_support_agent_ticket", json!({ "id": ids[0].0 }))
+			.unwrap();
+		assert_eq!(ticket["asked_for_person"], true);
 	}
 }

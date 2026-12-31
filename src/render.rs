@@ -3,7 +3,7 @@ use std::fmt::Write as _;
 use chrono::{DateTime, FixedOffset};
 use serde_json::Value;
 
-use crate::anthropic::Model;
+use crate::{agent::FILING, anthropic::Model};
 
 const WRAP_OPEN: &str = "<untrusted ";
 const WRAP_CLOSE: &str = "</untrusted>";
@@ -170,6 +170,10 @@ fn scalar(value: &Value) -> String {
 		Value::Null => String::new(),
 		other => other.to_string(),
 	}
+}
+
+pub fn flag(value: &Value, key: &str) -> bool {
+	value.get(key).and_then(Value::as_bool) == Some(true)
 }
 
 fn items<'a>(value: &'a Value, key: &str) -> &'a [Value] {
@@ -519,6 +523,11 @@ fn current(view: &TurnView<'_>) -> String {
 	} else {
 		"no"
 	};
+	let asked = if flag(ticket, "asked_for_person") {
+		"yes"
+	} else {
+		"no"
+	};
 	let linked = match ticket.get("linked").and_then(Value::as_bool) {
 		Some(true) => "yes",
 		Some(false) => "no",
@@ -536,7 +545,7 @@ fn current(view: &TurnView<'_>) -> String {
 		"</messages>\n<state mode=\"{}\" linked=\"{linked}\" \
 		 language=\"{}\" category=\"{}\" priority=\"{}\" tags=\"{tags}\" status=\"{}\" \
 		 owner=\"{}\" solve_check=\"{solve_check}\" info_gathering=\"{gathering}\" \
-		 incident=\"{}\" escalated=\"{escalated}\" issues=\"{}\" model=\"{}\" \
+		 asked_for_person=\"{asked}\" incident=\"{}\" escalated=\"{escalated}\" issues=\"{}\" model=\"{}\" \
 		 opus=\"{}\"/>",
 		or_none(attr(&text(ticket, "mode"))),
 		or_none(attr(&text(ticket, "language"))),
@@ -637,6 +646,13 @@ fn current(view: &TurnView<'_>) -> String {
 	}
 	let incidents = view.incidents.map(plain).unwrap_or_default();
 	let _ = write!(out, "<active_incidents>{incidents}</active_incidents>");
+	if flag(ticket, "filing_only") {
+		let _ = write!(
+			out,
+			"\n<filing_only>\n{}\n</filing_only>",
+			FILING.trim_end()
+		);
+	}
 	out
 }
 
@@ -711,5 +727,30 @@ mod tests {
 			slot("log", cut),
 			format!("<untrusted source=\"log\">{cut}</untrusted>")
 		);
+	}
+
+	#[test]
+	fn the_ticket_says_when_a_person_was_asked_for_or_only_filing_is_left() {
+		let shown = |ticket| {
+			let message = turn_message(&TurnView {
+				ticket: &ticket,
+				history: None,
+				incidents: None,
+				digests: &[],
+				articles: &[],
+				model: Model::Sonnet,
+				opus_on: false,
+			});
+			assert!(!message.steady.concat().contains("filing_only"));
+			message.current
+		};
+		let plain = shown(json!({}));
+		assert!(plain.contains("asked_for_person=\"no\""));
+		assert!(!plain.contains("filing_only"));
+		let asked = shown(json!({ "asked_for_person": true, "filing_only": false }));
+		assert!(asked.contains("asked_for_person=\"yes\""));
+		assert!(!asked.contains("filing_only"));
+		let filing = shown(json!({ "filing_only": true }));
+		assert!(filing.contains("<filing_only>\nStaff have this ticket"));
 	}
 }

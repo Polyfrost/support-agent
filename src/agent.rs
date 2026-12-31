@@ -38,6 +38,7 @@ const DEFAULT_STYLE: &str = include_str!("prompts/style.txt");
 pub const CLASSIFY: &str = include_str!("prompts/classify.txt");
 pub const DIGEST: &str = include_str!("prompts/digest.txt");
 pub const MACRO: &str = include_str!("prompts/macro.txt");
+pub const FILING: &str = include_str!("prompts/filing.txt");
 const DEFAULT_PERSONA: &str = "Frost";
 
 pub type CachedDigest = (String, Vec<RawSlice>, Instant);

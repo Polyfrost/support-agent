@@ -330,5 +330,10 @@ mod tests {
 			Some("snooze_end")
 		);
 		assert_eq!(wake_of(Some("message"), &wake, "reason"), None);
+		let item = json!({ "reason": "wake", "wake": "file_bug" });
+		assert_eq!(
+			wake_of(Some("wake"), &item, "wake").as_deref(),
+			Some("file_bug")
+		);
 	}
 }
