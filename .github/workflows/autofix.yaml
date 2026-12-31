@@ -145,6 +145,8 @@ jobs:
             - id: publish
               env:
                   GH_TOKEN: ${{ steps.app.outputs.token }}
+                  REPO: ${{ needs.pick.outputs.repo }}
+                  ISSUE: ${{ needs.pick.outputs.issue }}
                   BOT_NAME: ${{ steps.app.outputs.app-slug }}[bot]
                   BOT_EMAIL: ${{ steps.app.outputs.app-slug }}[bot]@users.noreply.github.com
               run: python3 autofix/autofix.py publish

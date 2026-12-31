@@ -62,7 +62,7 @@ class Patch(unittest.TestCase):
 
     def test_refuses(self):
         for bad in ("", patch(".github/workflows/a.yml"), patch("gradlew"), patch("build.gradle.kts"),
-                    patch("buildSrc/A.kt"), patch("gradle/libs.versions.toml"), patch(".gitattributes"),
+                    patch("buildSrc/A.kt"), patch("scripts/check.txt"), patch("a/b.py"), patch("gradle.properties"), patch("gradle/libs.versions.toml"), patch(".gitattributes"),
                     patch("src/assets/x/lang/de_de.json"), patch(mode="120000"),
                     patch(line="ghp_" + "a" * 36),
                     patch(line="x\n".join("+" for _ in range(1))) + "".join(patch(f"src/{n}.java") for n in range(30))):
@@ -89,6 +89,14 @@ class Text(unittest.TestCase):
                                       "comments": {"nodes": [said("MEMBER", "wrong layer"), said("NONE", "spam")]}})
         self.assertEqual(notes, "# #3 Cap HUDs\n\nwrong layer\n")
 
+    def test_only_judging_steps_read_the_players_words(self):
+        with tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ, AUTOFIX_MODEL="f", AUTOFIX_REVIEW_MODEL="r"):
+            fixer = autofix.Fixer({"repo": "VanillaHUD", "title": "add a setting", "body": "", "notes": []}, Path(d))
+        self.assertIn("add a setting", fixer.about(False))
+        fixer.diagnosis = {"cause": "c"}
+        self.assertNotIn("add a setting", fixer.about(False))
+        self.assertIn("add a setting", fixer.about(True))
+
     def test_node(self):
         nodes = [":minecraft:1.8.9-ornithe", ":minecraft:1.21.1-fabric", ":minecraft:1.21.11-fabric", ":minecraft:26.2-fabric"]
         self.assertEqual(autofix.node_for(nodes, "Minecraft 1.21.11, Fabric 0.20.1"), ":minecraft:1.21.11-fabric")
@@ -104,7 +112,7 @@ class Loop(unittest.TestCase):
             fixer = autofix.Fixer({"repo": "VanillaHUD", "title": "", "body": "", "notes": []}, Path(d))
             state = {"patch": ""}
 
-            def ask(step, model, shape, prompt, write=False):
+            def ask(step, model, shape, prompt, write=False, whole_issue=False):
                 asked.append(step)
                 answer = answers.pop(0)
                 if write and "edit" in answer:
@@ -185,11 +193,12 @@ class Publish(unittest.TestCase):
             return json.dumps({"data": {"repository": {"issue": issue()}}}) if args[0] == "api" else ""
 
         here = os.getcwd()
-        with tempfile.TemporaryDirectory() as d, mock.patch.object(autofix, "gh", gh):
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(autofix, "gh", gh), \
+                mock.patch.dict(os.environ, REPO="VanillaHUD", ISSUE="7"):
             os.chdir(d)
             try:
-                Path("issue.json").write_text(json.dumps({"repo": "VanillaHUD", "number": 7, "branch": "main"}))
                 if result:
+                    Path("issue.json").write_text(json.dumps({"branch": "main"}))
                     Path("result.json").write_text(json.dumps(result))
                 autofix.publish()
             finally:
@@ -198,7 +207,8 @@ class Publish(unittest.TestCase):
 
     def test_failed_or_stopped_runs_release_the_issue(self):
         good = {"title": "fix: a", "body": "b", "patch": patch()}
-        for result in (None, {"stopped": "unproven"}, good, {**good, "patch": patch("gradlew")}, {**good, "body": "by Claude"}):
+        for result in (None, {"stopped": "unproven"}, good, {**good, "patch": patch("gradlew")}, {**good, "body": "by Claude"},
+                       {**good, "title": "<!-- x -->"}):
             calls = self.go(result)
             self.assertIn(("issue", "edit", 7, "-R", "Polyfrost/VanillaHUD", "--remove-label", "reviewing"), calls)
             self.assertFalse([c for c in calls if c[0] == "pr"])

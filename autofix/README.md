@@ -10,7 +10,7 @@ One run handles one issue:
 
 When it stops, the issue gets `autofix-skipped` and the reason is in the run's summary. Remove the label to let it try again, or start a run for that issue with a note.
 
-The model can only read and edit files in a checkout. Builds run in a container without any keys, and the job that can push never runs the model or the repo's code. Changes to workflows, build scripts, the Gradle wrapper, binaries and translations are refused.
+The model can only read and edit files in a checkout. Builds run in a container without any keys, and the job that can push never runs the model or the repo's code. Changes to workflows, build files, scripts, the Gradle wrapper, binaries and translations are refused.
 
 ## Repos it leaves alone
 
