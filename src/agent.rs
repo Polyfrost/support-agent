@@ -268,7 +268,6 @@ impl Agent {
 		prompt_version: &str,
 		persona: Option<&str>,
 		link_approval_timeout_secs: Option<u64>,
-		query: &str,
 	) -> Value {
 		let timeout = link_approval_timeout_secs
 			.map_or_else(|| self.config.link_approval_timeout.clone(), duration_words);
@@ -283,7 +282,7 @@ impl Agent {
 			);
 		}
 		let latest = prompt_version != PREVIOUS_PROMPT_VERSION;
-		let (rules, style, examples) =
+		let (rules, style, _) =
 			own.map_or((None, "", &[][..]), |persona| persona.voice(latest));
 		let rules = rules.unwrap_or(DEFAULT_STYLE);
 		let persona = PERSONA
@@ -291,12 +290,6 @@ impl Agent {
 			.replace("{{persona_name}}", name)
 			.replace("{{persona_style}}", style)
 			.replace("{{persona_rules}}", rules.trim_end());
-		let examples = persona::render_examples(&persona::similar(examples, query));
-		let persona = if examples.is_empty() {
-			persona
-		} else {
-			format!("{persona}\n\n{examples}")
-		};
 		let library = self
 			.library
 			.read()
@@ -311,6 +304,26 @@ impl Agent {
 			{ "type": "text", "text": stable, "cache_control": { "type": "ephemeral" } },
 			{ "type": "text", "text": persona.trim_end() }
 		])
+	}
+
+	/// Past replies like this message. They change with every message, so they stay
+	/// out of the system blocks.
+	pub fn examples(
+		&self,
+		prompt_version: &str,
+		persona: Option<&str>,
+		query: &str,
+	) -> String {
+		let latest = prompt_version != PREVIOUS_PROMPT_VERSION;
+		self.config.personas.get(persona_name(persona)).map_or_else(
+			String::new,
+			|persona| {
+				persona::render_examples(&persona::similar(
+					persona.voice(latest).2,
+					query,
+				))
+			},
+		)
 	}
 
 	pub async fn report_usage(

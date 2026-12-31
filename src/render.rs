@@ -312,8 +312,8 @@ fn release_watches(ticket: &Value) -> String {
 		.join("\n")
 }
 
-fn messages(ticket: &Value, out: &mut String) {
-	for message in items(ticket, "messages") {
+fn messages(ticket: &Value) -> impl Iterator<Item = String> {
+	items(ticket, "messages").iter().map(|message| {
 		let files = items(message, "attachment_ids")
 			.iter()
 			.filter_map(Value::as_str)
@@ -324,15 +324,14 @@ fn messages(ticket: &Value, out: &mut String) {
 		} else {
 			format!(" files=\"{files}\"")
 		};
-		let _ = writeln!(
-			out,
-			"<message id=\"{}\" from=\"{}\" at=\"{}\"{files}>{}</message>",
+		format!(
+			"<message id=\"{}\" from=\"{}\" at=\"{}\"{files}>{}</message>\n",
 			text(message, "id"),
 			author(&text(message, "author_kind")),
 			text(message, "created_at"),
 			slot("ticket", &text(message, "content"))
-		);
-	}
+		)
+	})
 }
 
 fn whispers(ticket: &Value, out: &mut String) {
@@ -435,7 +434,73 @@ fn incident_label(ticket: &Value) -> String {
 	}
 }
 
-pub fn turn_message(view: &TurnView<'_>) -> String {
+pub struct TurnMessage {
+	/// Starts the same every turn and only grows at the end, so Claude's cache can
+	/// reuse it: the ticket's opening, then one part per message.
+	pub steady: Vec<String>,
+	/// Everything that can change between turns.
+	pub current: String,
+}
+
+impl TurnMessage {
+	pub fn text(&self) -> String {
+		format!("{}{}", self.steady.concat(), self.current)
+	}
+}
+
+pub fn turn_message(view: &TurnView<'_>) -> TurnMessage {
+	let mut steady = vec![opening(view)];
+	steady.extend(messages(view.ticket));
+	TurnMessage {
+		steady,
+		current: current(view),
+	}
+}
+
+fn opening(view: &TurnView<'_>) -> String {
+	let ticket = view.ticket;
+	let mut out = String::new();
+	let _ = writeln!(
+		out,
+		"<ticket number=\"{}\" source=\"{}\">",
+		text(ticket, "number"),
+		text(ticket, "source")
+	);
+	let _ = writeln!(
+		out,
+		"<player>{}</player>",
+		slot("profile", &player_name(ticket))
+	);
+	let subject = text(ticket, "subject");
+	if !subject.is_empty() {
+		let _ = writeln!(out, "<subject>{}</subject>", slot("ticket", &subject));
+	}
+	let client_info = ticket.get("client_info").map(plain).unwrap_or_default();
+	let _ = writeln!(
+		out,
+		"<client_info>{}</client_info>",
+		slot("ticket", &client_info)
+	);
+	if !view.digests.is_empty() {
+		out.push_str("<log_digests>\n");
+		for digest in view.digests {
+			let _ = writeln!(
+				out,
+				"<digest file=\"{}\">{}</digest>\n<log_slices \
+				 file=\"{}\">{}</log_slices>",
+				digest.attachment_id,
+				slot("log", &digest.text),
+				digest.attachment_id,
+				slot("log", &digest.raw)
+			);
+		}
+		out.push_str("</log_digests>\n");
+	}
+	out.push_str("<messages>\n");
+	out
+}
+
+fn current(view: &TurnView<'_>) -> String {
 	let ticket = view.ticket;
 	let solve_check = ticket
 		.get("solve_check")
@@ -468,13 +533,11 @@ pub fn turn_message(view: &TurnView<'_>) -> String {
 	let mut out = String::new();
 	let _ = writeln!(
 		out,
-		"<ticket number=\"{}\" source=\"{}\" mode=\"{}\" linked=\"{linked}\" \
+		"</messages>\n<state mode=\"{}\" linked=\"{linked}\" \
 		 language=\"{}\" category=\"{}\" priority=\"{}\" tags=\"{tags}\" status=\"{}\" \
 		 owner=\"{}\" solve_check=\"{solve_check}\" info_gathering=\"{gathering}\" \
 		 incident=\"{}\" escalated=\"{escalated}\" issues=\"{}\" model=\"{}\" \
-		 opus=\"{}\">",
-		text(ticket, "number"),
-		text(ticket, "source"),
+		 opus=\"{}\"/>",
 		or_none(attr(&text(ticket, "mode"))),
 		or_none(attr(&text(ticket, "language"))),
 		or_none(attr(&text(ticket, "category"))),
@@ -487,15 +550,6 @@ pub fn turn_message(view: &TurnView<'_>) -> String {
 		if view.opus_on { "on" } else { "off" }
 	);
 	let _ = writeln!(out, "<projects>\n{}\n</projects>", projects(ticket));
-	let _ = writeln!(
-		out,
-		"<player>{}</player>",
-		slot("profile", &player_name(ticket))
-	);
-	let subject = text(ticket, "subject");
-	if !subject.is_empty() {
-		let _ = writeln!(out, "<subject>{}</subject>", slot("ticket", &subject));
-	}
 	if let Some(finding) = ticket
 		.get("audit_finding")
 		.filter(|finding| !finding.is_null())
@@ -511,12 +565,6 @@ pub fn turn_message(view: &TurnView<'_>) -> String {
 		tracked(ticket)
 	);
 	let _ = writeln!(out, "<notes>{}</notes>", text(ticket, "agent_notes"));
-	let client_info = ticket.get("client_info").map(plain).unwrap_or_default();
-	let _ = writeln!(
-		out,
-		"<client_info>{}</client_info>",
-		slot("ticket", &client_info)
-	);
 	let log_summary = ticket.get("log_summary").map(plain).unwrap_or_default();
 	let _ = writeln!(
 		out,
@@ -562,21 +610,6 @@ pub fn turn_message(view: &TurnView<'_>) -> String {
 	out.push_str("<attachments>\n");
 	attachments(ticket, &mut out);
 	out.push_str("</attachments>\n");
-	if !view.digests.is_empty() {
-		out.push_str("<log_digests>\n");
-		for digest in view.digests {
-			let _ = writeln!(
-				out,
-				"<digest file=\"{}\">{}</digest>\n<log_slices \
-				 file=\"{}\">{}</log_slices>",
-				digest.attachment_id,
-				slot("log", &digest.text),
-				digest.attachment_id,
-				slot("log", &digest.raw)
-			);
-		}
-		out.push_str("</log_digests>\n");
-	}
 	let _ = writeln!(out, "<open_requests>{}</open_requests>", requests(ticket));
 	let _ = writeln!(
 		out,
@@ -584,9 +617,7 @@ pub fn turn_message(view: &TurnView<'_>) -> String {
 		release_watches(ticket)
 	);
 	let _ = writeln!(out, "<history>{}</history>", history(view.history));
-	out.push_str("<messages>\n");
-	messages(ticket, &mut out);
-	out.push_str("</messages>\n<whispers>\n");
+	out.push_str("<whispers>\n");
 	whispers(ticket, &mut out);
 	out.push_str("</whispers>\n</ticket>\n");
 	if !view.articles.is_empty() {
@@ -628,12 +659,39 @@ mod tests {
 				model: Model::Sonnet,
 				opus_on: false,
 			})
+			.text()
 		};
 		assert!(shown(json!({ "subject": "hello" })).contains(
 			"<subject><untrusted source=\"ticket\">hello</untrusted></subject>"
 		));
 		assert!(!shown(json!({})).contains("<subject>"));
 		assert!(!shown(json!({ "subject": null })).contains("<subject>"));
+	}
+
+	#[test]
+	fn a_new_message_leaves_the_earlier_parts_as_they_were() {
+		let steady = |ticket| {
+			turn_message(&TurnView {
+				ticket: &ticket,
+				history: None,
+				incidents: None,
+				digests: &[],
+				articles: &[],
+				model: Model::Sonnet,
+				opus_on: false,
+			})
+			.steady
+		};
+		let first = json!({ "id": "1", "content": "it crashes" });
+		let before = steady(json!({
+			"number": 7, "status": "open", "messages": [first]
+		}));
+		let after = steady(json!({
+			"number": 7, "status": "pending", "wake": "message", "agent_notes": "asked",
+			"messages": [first, { "id": "2", "content": "any news" }]
+		}));
+		assert_eq!(after.len(), before.len() + 1);
+		assert_eq!(after[..before.len()], before);
 	}
 
 	#[test]

@@ -25,7 +25,7 @@ struct Entry {
 }
 
 /// Keeps the part of the prompt every ticket shares in Claude's cache through quiet
-/// spells. A ticket's own text changes every turn, so it can't be reused.
+/// spells. Refreshing each ticket's own part costs more than it saves.
 #[derive(Default)]
 pub struct KeepAlive {
 	entries: Mutex<HashMap<EntryKey, Entry>>,
