@@ -138,10 +138,15 @@ impl FakeModel for Scripted {
 		let first = messages
 			.first()
 			.and_then(|message| message.get("content"))
-			.and_then(Value::as_str);
+			.and_then(Value::as_array);
 		match (messages.len(), first) {
-			(1, Some(turn)) => Ok(Message {
-				content: self.first_step(turn),
+			(1, Some(blocks)) => Ok(Message {
+				content: self.first_step(
+					&blocks
+						.iter()
+						.filter_map(|block| block.get("text").and_then(Value::as_str))
+						.collect::<String>(),
+				),
 				stop_reason: Some("tool_use".to_owned()),
 				usage: usage(body, 300),
 				..Message::default()

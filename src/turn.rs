@@ -16,7 +16,7 @@ use crate::{
 	backend::{CallFailure, ToolError},
 	media,
 	mods::Source,
-	render::{self, Digest, KbArticle, RawSlice, TurnView},
+	render::{self, Digest, KbArticle, RawSlice, TurnMessage, TurnView},
 	spark,
 	stream::Step,
 	tools::{self, Kind, PROGRESS, USE_OPUS},
@@ -357,6 +357,27 @@ fn kind_of(message: &Value) -> &str {
 		.get("author_kind")
 		.and_then(Value::as_str)
 		.unwrap_or_default()
+}
+
+/// The cache mark goes on the last message, so the next turn pays only for what
+/// came after it.
+fn turn_content(message: TurnMessage, examples: &str, media: Vec<Value>) -> Vec<Value> {
+	let mut blocks: Vec<Value> = message
+		.steady
+		.into_iter()
+		.map(|text| json!({ "type": "text", "text": text }))
+		.collect();
+	if let Some(last) = blocks.last_mut() {
+		last["cache_control"] = json!({ "type": "ephemeral" });
+	}
+	let current = if examples.is_empty() {
+		message.current
+	} else {
+		format!("{}\n\n{examples}", message.current)
+	};
+	blocks.push(json!({ "type": "text", "text": current }));
+	blocks.extend(media);
+	blocks
 }
 
 fn latest_player_words(ticket: &Value) -> String {
@@ -1054,7 +1075,7 @@ impl Turn<'_> {
 			model: Model::Haiku,
 			opus_on: false,
 		};
-		let user = format!("{}\n{catalog}", render::turn_message(&view));
+		let user = format!("{}\n{catalog}", render::turn_message(&view).text());
 		let answer = self.haiku_text(MACRO, user, 64).await?;
 		let answer = answer.trim();
 		let Some(chosen) = entries
@@ -1488,17 +1509,14 @@ impl Turn<'_> {
 			self.prompt_version,
 			persona,
 			self.link_approval_timeout_secs,
-			&latest_player_words(ticket),
 		);
 		let tools = self.agent.tools().await;
-		let text = render::turn_message(&view);
-		let content = if media.is_empty() {
-			json!(text)
-		} else {
-			let mut blocks = vec![json!({ "type": "text", "text": text })];
-			blocks.extend(media);
-			json!(blocks)
-		};
+		let examples = self.agent.examples(
+			self.prompt_version,
+			persona,
+			&latest_player_words(ticket),
+		);
+		let content = turn_content(render::turn_message(&view), &examples, media);
 		let mut messages = vec![json!({ "role": "user", "content": content })];
 		let mut over_budget_calls = 0;
 		for _ in 0..MAX_STEPS {
@@ -1821,7 +1839,6 @@ pub async fn run(
 	ticket_id: Uuid,
 	wake: Option<String>,
 ) -> Disposition {
-	agent.keepalive.forget(ticket_id);
 	let started = match agent
 		.backend
 		.call("start_support_agent_turn", json!({ "id": ticket_id }))
@@ -1939,7 +1956,7 @@ pub async fn run(
 	{
 		agent
 			.keepalive
-			.remember(ticket_id, &turn.key_ref, model, body, started_at);
+			.remember(&turn.key_ref, model, body, started_at);
 	}
 	match result {
 		Ok(outcome) => {

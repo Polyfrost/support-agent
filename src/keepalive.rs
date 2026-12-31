@@ -5,7 +5,6 @@ use tokio::{
 	sync::watch,
 	time::{Instant, interval},
 };
-use uuid::Uuid;
 
 use crate::{agent::Agent, anthropic::Model};
 
@@ -14,59 +13,60 @@ const REFRESH_AFTER: Duration = Duration::from_secs(255);
 const WINDOW: Duration = Duration::from_secs(3600);
 const REFRESH_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// The key and the shared part itself, since any difference in it, such as the
+/// effort, can be a separate cache.
+type EntryKey = (String, String);
+
 struct Entry {
-	key_ref: String,
 	model: Model,
 	body: Value,
 	last_start: Instant,
 	turn_ended: Instant,
 }
 
+/// Keeps the part of the prompt every ticket shares in Claude's cache through quiet
+/// spells. Refreshing each ticket's own part costs more than it saves.
 #[derive(Default)]
 pub struct KeepAlive {
-	entries: Mutex<HashMap<Uuid, Entry>>,
+	entries: Mutex<HashMap<EntryKey, Entry>>,
 }
 
 struct Due {
-	ticket_id: Uuid,
-	key_ref: String,
+	key: EntryKey,
 	model: Model,
 	body: Value,
 }
 
-fn has_image(body: &Value) -> bool {
-	body["messages"]
-		.as_array()
-		.into_iter()
-		.flatten()
-		.filter_map(|message| message["content"].as_array())
-		.flatten()
-		.any(|block| block["type"] == "image")
+fn shared_part(mut body: Value) -> Value {
+	if let Value::Object(map) = &mut body {
+		map.insert("max_tokens".to_owned(), json!(0));
+		map.insert(
+			"messages".to_owned(),
+			json!([{ "role": "user", "content": "." }]),
+		);
+		map.remove("cache_control");
+		map.remove("stream");
+		map.remove("fallbacks");
+		if let Some(Value::Array(system)) = map.get_mut("system") {
+			system.truncate(1);
+		}
+	}
+	body
 }
 
 impl KeepAlive {
 	pub fn remember(
 		&self,
-		ticket_id: Uuid,
 		key_ref: &str,
 		model: Model,
-		mut body: Value,
+		body: Value,
 		last_start: Instant,
 	) {
-		// Player images make the request large, not worth an hour of cache refreshes.
-		if has_image(&body) {
-			return;
-		}
-		if let Value::Object(map) = &mut body {
-			map.insert("max_tokens".to_owned(), json!(0));
-			map.remove("stream");
-			map.remove("fallbacks");
-		}
+		let body = shared_part(body);
 		if let Ok(mut entries) = self.entries.lock() {
 			entries.insert(
-				ticket_id,
+				(key_ref.to_owned(), body.to_string()),
 				Entry {
-					key_ref: key_ref.to_owned(),
 					model,
 					body,
 					last_start,
@@ -76,9 +76,9 @@ impl KeepAlive {
 		}
 	}
 
-	pub fn forget(&self, ticket_id: Uuid) {
+	fn forget(&self, key: &EntryKey) {
 		if let Ok(mut entries) = self.entries.lock() {
-			entries.remove(&ticket_id);
+			entries.remove(key);
 		}
 	}
 
@@ -90,11 +90,10 @@ impl KeepAlive {
 		entries
 			.iter_mut()
 			.filter(|(_, entry)| now.duration_since(entry.last_start) >= REFRESH_AFTER)
-			.map(|(ticket_id, entry)| {
+			.map(|(key, entry)| {
 				entry.last_start = now;
 				Due {
-					ticket_id: *ticket_id,
-					key_ref: entry.key_ref.clone(),
+					key: key.clone(),
 					model: entry.model,
 					body: entry.body.clone(),
 				}
@@ -107,22 +106,25 @@ async fn refresh(agent: &Agent, due: Due) {
 	let deadline = Instant::now() + REFRESH_TIMEOUT;
 	match agent
 		.anthropic
-		.create(&due.key_ref, &due.body, deadline)
+		.create(&due.key.0, &due.body, deadline)
 		.await
 	{
 		Ok(message) => {
 			let usage = message.usage;
 			agent
-				.report_usage(None, due.model, &usage, &due.key_ref)
+				.report_usage(None, due.model, &usage, &due.key.0)
 				.await;
 			if usage.cache_read_input_tokens == 0 {
-				tracing::info!(ticket = %due.ticket_id, "the cache is gone, stopping refreshes");
-				agent.keepalive.forget(due.ticket_id);
+				tracing::info!(
+					model = due.model.tier(),
+					"the cache is gone, stopping refreshes"
+				);
+				agent.keepalive.forget(&due.key);
 			}
 		}
 		Err(error) => {
-			tracing::warn!(ticket = %due.ticket_id, %error, "a cache refresh failed");
-			agent.keepalive.forget(due.ticket_id);
+			tracing::warn!(model = due.model.tier(), %error, "a cache refresh failed");
+			agent.keepalive.forget(&due.key);
 		}
 	}
 }
@@ -148,24 +150,45 @@ pub async fn run(agent: std::sync::Arc<Agent>, mut shutdown: watch::Receiver<boo
 mod tests {
 	use serde_json::json;
 	use tokio::time::Instant;
-	use uuid::Uuid;
 
-	use super::KeepAlive;
+	use super::{KeepAlive, REFRESH_AFTER};
 	use crate::anthropic::Model;
 
 	#[test]
-	fn requests_with_images_are_not_kept_alive() {
+	fn one_refresh_covers_every_ticket_and_leaves_its_text_out() {
 		let keepalive = KeepAlive::default();
-		let image = json!({ "messages": [{ "role": "user", "content": [
-			{ "type": "text", "text": "ticket" },
-			{ "type": "image", "source": { "type": "base64", "media_type": "image/jpeg", "data": "" } }
-		] }] });
-		let text = json!({ "messages": [{ "role": "user", "content": "ticket" }] });
-		let (with, without) = (Uuid::now_v7(), Uuid::now_v7());
-		keepalive.remember(with, "k", Model::Sonnet, image, Instant::now());
-		keepalive.remember(without, "k", Model::Sonnet, text, Instant::now());
-		let entries = keepalive.entries.lock().unwrap();
-		assert!(!entries.contains_key(&with));
-		assert!(entries.contains_key(&without));
+		let started = Instant::now();
+		let turn = |model: &str, ticket: &str| {
+			json!({
+				"model": model,
+				"system": [
+					{ "type": "text", "text": "rules", "cache_control": { "type": "ephemeral" } },
+					{ "type": "text", "text": "persona" }
+				],
+				"tools": ["reply"],
+				"cache_control": { "type": "ephemeral" },
+				"messages": [{ "role": "user", "content": ticket }]
+			})
+		};
+		keepalive.remember("k", Model::Sonnet, turn("sonnet", "one"), started);
+		keepalive.remember("k", Model::Sonnet, turn("sonnet", "two"), started);
+		keepalive.remember("k", Model::Opus, turn("opus", "three"), started);
+		assert!(keepalive.due(started).is_empty());
+		let due = keepalive.due(started + REFRESH_AFTER);
+		assert_eq!(due.len(), 2);
+		for due in due {
+			assert_eq!(
+				due.body,
+				json!({
+					"model": due.model.tier(),
+					"max_tokens": 0,
+					"system": [
+						{ "type": "text", "text": "rules", "cache_control": { "type": "ephemeral" } }
+					],
+					"tools": ["reply"],
+					"messages": [{ "role": "user", "content": "." }]
+				})
+			);
+		}
 	}
 }
