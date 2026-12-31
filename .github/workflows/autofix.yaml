@@ -127,7 +127,9 @@ jobs:
               with:
                   persist-credentials: false
 
+            # a run that stopped early has none, and still has to release the issue
             - uses: actions/download-artifact@v4
+              continue-on-error: true
               with:
                   merge-multiple: true
 
