@@ -36,7 +36,7 @@ const AUDIT_HOLD: &str = "This is the daily check, so nothing goes to the player
                           broken_promise saying what. Otherwise fix your notes and send \
                           nothing.";
 const SLOW_TOOL_NOTE: &str = "That took too long and was stopped. Try something else, \
-                              or reply with what you have.";
+                              or carry on with what you have.";
 const MAX_STEPS: usize = 40;
 const REPLY_WAITS: &str = "Not done: read the issue result first, then call this again.";
 const SCREENING_WAIT: Duration = Duration::from_secs(15);
@@ -111,6 +111,14 @@ const MEDIA_TOKENS: u64 = 24_000;
 const MEDIA_SEEN: usize = 2_000;
 const KB_CUT_NOTE: &str = "[The rest is cut. Read the whole article with read_article.]";
 
+const FILE_BUG: &str = "file_bug";
+const FILING_ONLY: &str = "Not done: staff have this ticket. This turn can only read, \
+                           file or link the bug, save findings and leave a note.";
+const FILING_OVER: &str = "Not done: this turn already tried to file or link the bug.";
+const FILE_NOW_NOTE: &str = "Stop looking things up. File or link the bug now if you have \
+                             enough and already checked for a duplicate, or leave a \
+                             one-line note on what is missing.";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Disposition {
 	Done,
@@ -158,8 +166,9 @@ enum Slow {
 }
 
 impl Slow {
-	fn note(&self) -> &'static str {
+	fn note(&self, filing: bool) -> &'static str {
 		match self {
+			Self::NoTime if filing => FILE_NOW_NOTE,
 			Self::NoTime => NO_TIME_NOTE,
 			Self::TimedOut => SLOW_TOOL_NOTE,
 		}
@@ -191,6 +200,7 @@ struct Started {
 	canary: bool,
 }
 
+#[expect(clippy::struct_excessive_bools, reason = "each records its own step")]
 struct Turn<'a> {
 	agent: &'a Agent,
 	ticket_id: Uuid,
@@ -213,6 +223,14 @@ struct Turn<'a> {
 	tool_started: Option<Instant>,
 	tool_time: Duration,
 	wake: Option<String>,
+	/// Staff have the ticket, so the turn only files or links the bug.
+	filing: bool,
+	filed: bool,
+	/// GitHub or the backend was down when the bug was filed or linked.
+	filing_failed: bool,
+	/// The last search for a duplicate got no answer.
+	search_down: bool,
+	noted: bool,
 	progress: Progress,
 }
 
@@ -956,6 +974,7 @@ impl Turn<'_> {
 	) -> Result<Option<Outcome>, TurnError> {
 		if !self.haiku()
 			|| render::text(ticket, "owner") != "agent"
+			|| render::flag(ticket, "asked_for_person")
 			|| is_set(ticket, "solve_check")
 			|| is_set(ticket, "info_gathering_since")
 			|| is_set(ticket, "audit_finding")
@@ -1018,6 +1037,7 @@ impl Turn<'_> {
 			|| is_set(ticket, "info_gathering_since")
 			|| is_set(ticket, "audit_finding")
 			|| is_set(ticket, "wake")
+			|| render::flag(ticket, "asked_for_person")
 			|| !items(ticket, "whispers").is_empty()
 			|| !items(ticket, "tracked_issues").is_empty()
 			|| !items(ticket, "issues").is_empty()
@@ -1175,6 +1195,7 @@ impl Turn<'_> {
 			for result in done {
 				match result {
 					Ok(used) => tokens += used,
+					Err(TurnError::HandedOff) if self.filing => {}
 					Err(error) => {
 						failure.get_or_insert(error);
 					}
@@ -1224,6 +1245,9 @@ impl Turn<'_> {
 	}
 
 	fn effort(&self, model: Model, ticket: &Value) -> String {
+		if self.filing {
+			return "low".to_owned();
+		}
 		match model {
 			Model::Opus => self.agent.config.opus_effort.clone(),
 			Model::Haiku => "low".to_owned(),
@@ -1287,6 +1311,16 @@ impl Turn<'_> {
 		})
 	}
 
+	/// One try per turn: a failed one may still have left a draft or an issue.
+	const fn filing_over(&self) -> bool {
+		self.filing && (self.filed || self.filing_failed)
+	}
+
+	/// These notes ask for a reply, which a filing turn can't send.
+	fn stop_note(&self, note: &'static str) -> &'static str {
+		if self.filing { FILE_NOW_NOTE } else { note }
+	}
+
 	fn slow_tools(&self) -> bool {
 		let running = self.tool_started.map_or(Duration::ZERO, |at| at.elapsed());
 		self.tool_started.is_some() || (self.tool_time + running) * 2 >= TURN_LIMIT
@@ -1325,6 +1359,12 @@ impl Turn<'_> {
 		let id = render::text(block, "id");
 		let name = render::text(block, "name");
 		let input = block.get("input").cloned().unwrap_or_else(|| json!({}));
+		if self.filing && !tools::allowed_when_filing(&name) {
+			return Ok(tool_result(&id, FILING_ONLY, true));
+		}
+		if self.filing_over() && files_bug(block) {
+			return Ok(tool_result(&id, FILING_OVER, true));
+		}
 		if name == USE_OPUS {
 			self.progress.tool(&tools::label(&name, &input));
 			let (text, error) = self.use_opus(model);
@@ -1343,7 +1383,7 @@ impl Turn<'_> {
 		}
 		if tools::LOCAL_TOOLS.contains(&name.as_str()) {
 			if self.used_tokens >= self.budget_tokens {
-				return Ok(tool_result(&id, BUDGET_NOTE, true));
+				return Ok(tool_result(&id, self.stop_note(BUDGET_NOTE), true));
 			}
 			self.progress.tool(&tools::label(&name, &input));
 			let agent = self.agent;
@@ -1401,7 +1441,9 @@ impl Turn<'_> {
 			};
 			let result = match self.timed(work).await {
 				Ok(result) => result,
-				Err(slow) => return Ok(tool_result(&id, slow.note(), true)),
+				Err(slow) => {
+					return Ok(tool_result(&id, slow.note(self.filing), true));
+				}
 			};
 			let source = match name.as_str() {
 				"search_code" | "find_files" | "read_code" => "github",
@@ -1425,7 +1467,7 @@ impl Turn<'_> {
 			));
 		};
 		if route.kind == Kind::Read && self.used_tokens >= self.budget_tokens {
-			return Ok(tool_result(&id, BUDGET_NOTE, true));
+			return Ok(tool_result(&id, self.stop_note(BUDGET_NOTE), true));
 		}
 		if route.kind == Kind::Reply && self.delivery.is_some() {
 			return Ok(tool_result(
@@ -1442,11 +1484,18 @@ impl Turn<'_> {
 				.await
 			{
 				Ok(called) => called,
-				Err(slow) => return Ok(tool_result(&id, slow.note(), true)),
+				Err(slow) => {
+					self.search_down |= name == "search_issues";
+					return Ok(tool_result(&id, slow.note(self.filing), true));
+				}
 			}
 		} else {
 			agent.backend.call(route.tool, route.arguments).await
 		};
+		if name == "search_issues" {
+			self.search_down =
+				matches!(&called, Err(CallFailure::Tool(error)) if error.status >= 500);
+		}
 		match called {
 			Ok(mut value) => {
 				if name == "search_articles" {
@@ -1458,6 +1507,8 @@ impl Turn<'_> {
 					Kind::Write => self.wrote = true,
 					Kind::Read => {}
 				}
+				self.filed |= files_bug(block);
+				self.noted |= name == "add_note";
 				if name == "update_ticket" && is_set(&input, "agent_notes") {
 					self.notes_written = true;
 				}
@@ -1472,7 +1523,19 @@ impl Turn<'_> {
 			Err(CallFailure::Tool(error)) if hands_off(&error) => {
 				Err(TurnError::HandedOff)
 			}
-			Err(CallFailure::Tool(error)) => Ok(tool_result(&id, &error.text, true)),
+			Err(CallFailure::Tool(error)) if error.is(409, "filing_only") => {
+				self.filing = true;
+				Ok(tool_result(&id, FILING_ONLY, true))
+			}
+			Err(CallFailure::Tool(error)) => {
+				if files_bug(block) {
+					// The issue exists, so filing again would make a second one.
+					self.filed |= error.is(500, "filed_not_recorded")
+						|| error.is(409, "already_filed");
+					self.filing_failed |= error.status >= 500;
+				}
+				Ok(tool_result(&id, &error.text, true))
+			}
 			Err(error @ CallFailure::Connection(_)) => {
 				Err(TurnError::Failed(error.to_string()))
 			}
@@ -1489,7 +1552,8 @@ impl Turn<'_> {
 		media: Vec<Value>,
 	) -> Result<Outcome, TurnError> {
 		let notes = render::text(ticket, "agent_notes");
-		let mut model = if self.opus() && opus_issue_open(&notes) {
+		let opus_on = self.opus() && !self.filing;
+		let mut model = if opus_on && opus_issue_open(&notes) {
 			Model::Opus
 		} else {
 			self.main_model.unwrap_or(Model::Sonnet)
@@ -1502,7 +1566,7 @@ impl Turn<'_> {
 			digests,
 			articles,
 			model,
-			opus_on: self.opus(),
+			opus_on,
 		};
 		let persona = ticket.get("persona").and_then(Value::as_str);
 		let system = self.agent.system_blocks(
@@ -1510,12 +1574,17 @@ impl Turn<'_> {
 			persona,
 			self.link_approval_timeout_secs,
 		);
-		let tools = self.agent.tools().await;
-		let examples = self.agent.examples(
-			self.prompt_version,
-			persona,
-			&latest_player_words(ticket),
-		);
+		let mut tools = self.agent.tools().await;
+		let examples = if self.filing {
+			tools = tools::for_filing(tools);
+			String::new()
+		} else {
+			self.agent.examples(
+				self.prompt_version,
+				persona,
+				&latest_player_words(ticket),
+			)
+		};
 		let content = turn_content(render::turn_message(&view), &examples, media);
 		let mut messages = vec![json!({ "role": "user", "content": content })];
 		let mut over_budget_calls = 0;
@@ -1575,9 +1644,13 @@ impl Turn<'_> {
 				match OVER_BUDGET_CALLS.saturating_sub(over_budget_calls) {
 					0 => {}
 					1 if self.delivery.is_none() => {
-						results.push(json!({ "type": "text", "text": LAST_STEP_NOTE }));
+						results.push(
+							json!({ "type": "text", "text": self.stop_note(LAST_STEP_NOTE) }),
+						);
 					}
-					_ => results.push(json!({ "type": "text", "text": BUDGET_NOTE })),
+					_ => results.push(
+						json!({ "type": "text", "text": self.stop_note(BUDGET_NOTE) }),
+					),
 				}
 			}
 			let wrapped_up =
@@ -1590,7 +1663,7 @@ impl Turn<'_> {
 						)
 					}) && results.iter().all(|result| !is_set(result, "is_error"));
 			messages.push(json!({ "role": "user", "content": results }));
-			if self.handed || wrapped_up {
+			if self.handed || wrapped_up || self.filing_over() {
 				break;
 			}
 		}
@@ -1612,6 +1685,7 @@ impl Turn<'_> {
 		)
 		.await;
 		let mut ticket = ticket?;
+		self.filing = render::flag(&ticket, "filing_only");
 		let history = history?;
 		let incidents = incidents?;
 		if let Some(wake) = self.wake.clone()
@@ -1625,12 +1699,16 @@ impl Turn<'_> {
 		let persona = ticket.get("persona").and_then(Value::as_str);
 		let agent = self.agent;
 		let audit_only = self.audit_only();
+		let needs_articles = !audit_only && !self.filing;
 		let wanted = if audit_only {
 			Vec::new()
 		} else {
 			agent.media_seen.lock().map_or_else(
 				|_| Vec::new(),
-				|seen| media::wanted(&ticket, |id| seen.contains(id)),
+				|seen| {
+					// A filing turn needs the clip of the bug, even an old one.
+					media::wanted(&ticket, |id| !self.filing && seen.contains(id))
+				},
 			)
 		};
 		let new_media = !wanted.is_empty() && agent.backend.has_tool(media::TOOL).await;
@@ -1643,13 +1721,14 @@ impl Turn<'_> {
 		let allowance =
 			MEDIA_TOKENS.min(self.budget_tokens.saturating_sub(self.used_tokens));
 		let turn_id = self.turn_id;
+		let mut media_late = false;
 		let (digests, articles, loaded) = join3(
 			Box::pin(self.digest_logs(&ticket)),
 			async {
-				if audit_only {
-					Vec::new()
-				} else {
+				if needs_articles {
 					kb_articles(agent, &ticket).await
+				} else {
+					Vec::new()
 				}
 			},
 			timeout(
@@ -1671,6 +1750,7 @@ impl Turn<'_> {
 			Ok(Err(_)) => return Err(TurnError::Stale),
 			Err(_) => {
 				tracing::info!(ticket = %self.ticket_id, "the player's media took too long, leaving it out");
+				media_late = true;
 				media::Loaded::default()
 			}
 		};
@@ -1684,6 +1764,14 @@ impl Turn<'_> {
 				loaded.blocks,
 			)
 			.await?;
+		if self.filing
+			&& !self.filed
+			&& (self.filing_failed || self.search_down || media_late || !self.noted)
+		{
+			return Err(TurnError::Failed(
+				"the filing turn didn't get what it needed to file the bug".to_owned(),
+			));
+		}
 		// Only after a finished turn, so a failed or stale one shows the media again.
 		if let Ok(mut seen) = agent.media_seen.lock() {
 			// shortcut: forgets everything at the cap, so old media can show once more.
@@ -1766,11 +1854,11 @@ impl Turn<'_> {
 		self.end_with(json!({ "outcome": outcome.as_str() })).await;
 	}
 
-	async fn end_slow(&self) {
+	async fn end_outside_breaker(&self, detail: &str) {
 		self.end_with(json!({
 			"outcome": Outcome::Error.as_str(),
 			"skip_breaker": true,
-			"detail": "The turn ran out of time waiting on slow tools."
+			"detail": detail
 		}))
 		.await;
 	}
@@ -1917,6 +2005,13 @@ pub async fn run(
 		last_request: None,
 		tool_started: None,
 		tool_time: Duration::ZERO,
+		filing: wake
+			.as_deref()
+			.is_some_and(|wake| wake.split(", ").any(|reason| reason == FILE_BUG)),
+		filed: false,
+		filing_failed: false,
+		search_down: false,
+		noted: false,
 		wake,
 		progress: Progress {
 			steps: progress,
@@ -1952,6 +2047,7 @@ pub async fn run(
 	};
 	if let Some((model, body, started_at)) = turn.last_request.take()
 		&& agent.config.keepalive
+		&& !turn.filing
 		&& result.is_ok()
 	{
 		agent
@@ -1963,6 +2059,17 @@ pub async fn run(
 			tracing::info!(ticket = %ticket_id, outcome = outcome.as_str(), wrote = turn.wrote, "turn ended");
 			turn.end(outcome).await;
 			Disposition::Done
+		}
+		Err(error) if turn.filing => {
+			tracing::warn!(ticket = %ticket_id, ?error, filed = turn.filed, "the filing turn stopped early");
+			if turn.filed {
+				turn.end(Outcome::Noted).await;
+			} else {
+				turn.end_outside_breaker("The turn to file the bug didn't finish.")
+					.await;
+			}
+			// The backend offers the turn again itself.
+			Disposition::Drop
 		}
 		Err(TurnError::Stale) => {
 			tracing::info!(ticket = %ticket_id, "the turn lost the ticket");
@@ -1981,7 +2088,8 @@ pub async fn run(
 		}
 		Err(TurnError::SlowTools) => {
 			tracing::warn!(ticket = %ticket_id, "the turn ran over its time waiting on tools");
-			turn.end_slow().await;
+			turn.end_outside_breaker("The turn ran out of time waiting on slow tools.")
+				.await;
 			Disposition::Failed
 		}
 		Err(TurnError::Refused(_)) if turn.delivery.is_some() || turn.handed => {
@@ -2054,14 +2162,17 @@ mod tests {
 	use uuid::Uuid;
 
 	use super::{
-		AI_NOTE, LAST_STEP_NOTE, PROGRESS, PROGRESS_QUEUE, draft_order,
-		file_before_reply, not_filed, run, send_order, tool_result, without_ai_note,
+		AI_NOTE, Disposition, FILE_NOW_NOTE, LAST_STEP_NOTE, MACROS, PROGRESS,
+		PROGRESS_QUEUE, draft_order, file_before_reply, not_filed, run, send_order,
+		tool_result, without_ai_note,
 	};
 	use crate::{
 		agent::Agent,
-		anthropic::{Anthropic, CallError, FakeModel, Message, Usage},
-		backend::{Backend, CallFailure, Stub},
+		anthropic::{Anthropic, CallError, FakeModel, Message, Model, Usage},
+		backend::{Backend, CallFailure, Stub, ToolError},
 		eval::eval_config,
+		media,
+		tools::BACKEND_TOOLS,
 	};
 
 	struct WhisperTicket {
@@ -2308,5 +2419,367 @@ mod tests {
 		let closed = json!({ "state": "closed_not_planned", "number": 1 }).to_string();
 		assert!(not_filed(&tool_result("a", &closed, false)));
 		assert!(not_filed(&tool_result("a", "GitHub is down", true)));
+	}
+
+	struct Desk {
+		tools: HashSet<String>,
+		ticket: Value,
+		budget: u64,
+		refuse: Option<(&'static str, u16, &'static str)>,
+		called: Mutex<Vec<String>>,
+		ended: Mutex<Vec<Value>>,
+	}
+
+	impl Stub for Desk {
+		fn tools(&self) -> &HashSet<String> {
+			&self.tools
+		}
+
+		fn call(&self, name: &str, arguments: Value) -> Result<Value, CallFailure> {
+			self.called.lock().unwrap().push(name.to_owned());
+			if let Some((tool, status, code)) = self.refuse
+				&& tool == name
+			{
+				return Err(CallFailure::Tool(ToolError {
+					status,
+					code: code.to_owned(),
+					retry_after: None,
+					text: code.to_owned(),
+				}));
+			}
+			Ok(match name {
+				"start_support_agent_turn" => json!({
+					"turn_id": Uuid::now_v7(),
+					"key_ref": "test",
+					"models": ["haiku", "sonnet", "opus"],
+					"budget": { "tokens": self.budget }
+				}),
+				"get_support_agent_ticket" => self.ticket.clone(),
+				"support_agent_file_issue" => json!({ "state": "open", "number": 4 }),
+				MACROS => {
+					json!({ "items": [{ "id": "ACK", "name": "hi", "body": "hi" }] })
+				}
+				"end_support_agent_turn" => {
+					self.ended.lock().unwrap().push(arguments["body"].clone());
+					json!({})
+				}
+				_ => json!({ "items": [] }),
+			})
+		}
+	}
+
+	/// Calls these tools one step at a time, then stops. `+` puts several in one
+	/// step. A step named `refuse` or
+	/// `fail` is the model refusing or failing.
+	struct Steps {
+		names: &'static [&'static str],
+		bodies: Mutex<Vec<Value>>,
+	}
+
+	impl FakeModel for Steps {
+		fn create(&self, body: &Value) -> Result<Message, CallError> {
+			let mut message = Message {
+				stop_reason: Some("end_turn".to_owned()),
+				content: vec![json!({ "type": "text", "text": "ACK" })],
+				usage: Usage {
+					input_tokens: 10,
+					..Usage::default()
+				},
+				..Message::default()
+			};
+			if body.get("tools").is_none() {
+				return Ok(message);
+			}
+			let mut bodies = self.bodies.lock().unwrap();
+			match self.names.get(bodies.len()) {
+				None => {}
+				Some(&"fail") => return Err(CallError::Balance),
+				Some(&"refuse") => message.stop_reason = Some("refusal".to_owned()),
+				Some(name) => {
+					message.stop_reason = Some("tool_use".to_owned());
+					message.content = name
+						.split('+')
+						.map(|name| {
+							json!({ "type": "tool_use", "id": "x", "name": name, "input": { "q": "x", "key": "x", "content": "x" } })
+						})
+						.collect();
+				}
+			}
+			bodies.push(body.clone());
+			Ok(message)
+		}
+	}
+
+	struct Ran {
+		disposition: Disposition,
+		called: Vec<String>,
+		ended: Vec<Value>,
+		bodies: Vec<Value>,
+	}
+
+	impl Ran {
+		fn count(&self, name: &str) -> usize {
+			self.called.iter().filter(|called| *called == name).count()
+		}
+
+		fn called(&self, name: &str) -> bool {
+			self.count(name) > 0
+		}
+	}
+
+	async fn desk_turn(
+		ticket: Value,
+		names: &'static [&'static str],
+		budget: u64,
+		refuse: Option<(&'static str, u16, &'static str)>,
+	) -> Ran {
+		let desk = Arc::new(Desk {
+			tools: BACKEND_TOOLS
+				.iter()
+				.map(|tool| (*tool).to_owned())
+				.collect(),
+			ticket,
+			budget,
+			refuse,
+			called: Mutex::default(),
+			ended: Mutex::default(),
+		});
+		let model = Arc::new(Steps {
+			names,
+			bodies: Mutex::default(),
+		});
+		let _ = rustls::crypto::ring::default_provider().install_default();
+		let http = Client::new();
+		let agent = Agent::new(
+			eval_config().unwrap(),
+			Backend::stubbed(http.clone(), desk.clone()),
+			Anthropic::faked(http.clone(), "test", model.clone()),
+			http,
+			Uuid::now_v7(),
+		);
+		agent.media_seen.lock().unwrap().insert("clip".to_owned());
+		let wake = desk.ticket["filing_only"]
+			.as_bool()
+			.map(|_| "file_bug".to_owned());
+		let disposition = run(Arc::new(agent), Uuid::now_v7(), wake).await;
+		Ran {
+			disposition,
+			called: desk.called.lock().unwrap().clone(),
+			ended: desk.ended.lock().unwrap().clone(),
+			bodies: model.bodies.lock().unwrap().clone(),
+		}
+	}
+
+	fn staff_ticket() -> Value {
+		json!({
+			"mode": "send",
+			"owner": "staff",
+			"category": "bug",
+			"filing_only": true,
+			"agent_notes": "Likely cause: our screen. Opus was brought in, it's on us.",
+			"messages": [{
+				"author_kind": "contact",
+				"content": "Pressing the search key in the settings screen closes it"
+			}]
+		})
+	}
+
+	#[tokio::test]
+	async fn a_filing_turn_files_the_bug_and_ends_without_a_reply() {
+		let ran =
+			desk_turn(staff_ticket(), &["file_issue", "file_issue"], 100_000, None).await;
+		assert_eq!(ran.disposition, Disposition::Done);
+		assert_eq!(ran.bodies.len(), 1);
+		assert!(ran.called("support_agent_file_issue"));
+		assert_eq!(ran.ended[0]["outcome"], "noted");
+		let body = &ran.bodies[0];
+		assert_eq!(body["output_config"]["effort"], "low");
+		assert_eq!(body["model"], Model::Sonnet.id());
+		let mut offered: Vec<_> = body["tools"]
+			.as_array()
+			.unwrap()
+			.iter()
+			.map(|tool| tool["name"].as_str().unwrap())
+			.collect();
+		offered.sort_unstable();
+		assert_eq!(
+			offered,
+			[
+				"add_note",
+				"decompile_class",
+				"file_issue",
+				"find_files",
+				"inspect_mod",
+				"link_issue",
+				"read_article",
+				"read_code",
+				"read_findings",
+				"read_log",
+				"read_mod_file",
+				"read_sentry_issue",
+				"read_spark",
+				"release_notes",
+				"search_articles",
+				"search_code",
+				"search_findings",
+				"search_issues",
+				"search_sentry",
+				"write_findings",
+			]
+		);
+	}
+
+	#[tokio::test]
+	async fn a_filing_turn_never_reaches_the_player_or_hands_off() {
+		let ran = desk_turn(
+			staff_ticket(),
+			&[
+				"reply",
+				"request_files",
+				"update_ticket",
+				"escalate",
+				"hand_off",
+				"use_opus",
+				"add_note",
+			],
+			100_000,
+			None,
+		)
+		.await;
+		for tool in [
+			"support_agent_reply",
+			"support_agent_requests",
+			"update_support_agent_ticket",
+			"support_agent_escalate",
+			"support_agent_handoff",
+		] {
+			assert!(!ran.called(tool), "{tool}");
+		}
+		assert!(ran.called("support_agent_note"));
+		assert_eq!(ran.ended[0]["outcome"], "noted");
+	}
+
+	#[tokio::test]
+	async fn a_filing_turn_that_fails_is_left_for_the_backend_to_retry() {
+		for (names, refuse) in [
+			(&["refuse"][..], None),
+			(
+				&["fail"],
+				Some(("support_agent_key_empty", 503, "agent_paused")),
+			),
+			(&["add_note"], Some(("support_agent_note", 409, "paused"))),
+			(
+				&["search_issues"],
+				Some(("get_support_agent_ticket", 500, "internal")),
+			),
+			(&["search_issues"], None),
+			(&["write_findings"], None),
+			(
+				&["search_issues", "add_note"],
+				Some(("support_agent_search_issues", 502, "github_unavailable")),
+			),
+			(&["add_note"], Some(("support_agent_note", 500, "internal"))),
+			(
+				&["file_issue+file_issue"],
+				Some(("support_agent_file_issue", 502, "github_unavailable")),
+			),
+		] {
+			let ran = desk_turn(staff_ticket(), names, 100_000, refuse).await;
+			assert_eq!(ran.disposition, Disposition::Drop, "{names:?}");
+			assert_eq!(ran.ended[0]["outcome"], "error", "{names:?}");
+			assert_eq!(ran.ended[0]["skip_breaker"], true, "{names:?}");
+			assert!(!ran.called("support_agent_handoff"), "{names:?}");
+			assert!(ran.count("support_agent_file_issue") <= 1, "{names:?}");
+			if names == ["write_findings"] {
+				assert!(ran.called("support_agent_write_findings"));
+			}
+		}
+		let recorded = desk_turn(
+			staff_ticket(),
+			&["file_issue+link_issue+file_issue", "file_issue"],
+			100_000,
+			Some(("support_agent_file_issue", 500, "filed_not_recorded")),
+		)
+		.await;
+		assert!(!recorded.called("support_agent_link_issue"));
+		assert_eq!(recorded.ended[0]["outcome"], "noted");
+		assert_eq!(recorded.bodies.len(), 1);
+		assert_eq!(recorded.count("support_agent_file_issue"), 1);
+		let replayed = desk_turn(
+			staff_ticket(),
+			&["file_issue"],
+			100_000,
+			Some(("support_agent_file_issue", 409, "already_filed")),
+		)
+		.await;
+		assert_eq!(replayed.ended[0]["outcome"], "noted");
+	}
+
+	#[tokio::test]
+	async fn a_filing_turn_looks_at_a_clip_shown_before() {
+		let mut ticket = staff_ticket();
+		ticket["attachments"] = json!([{ "id": "clip", "content_type": "video/mp4", "file_name": "bug.mp4" }]);
+		ticket["messages"][0]["attachment_ids"] = json!(["clip"]);
+		ticket["messages"]
+			.as_array_mut()
+			.unwrap()
+			.push(json!({ "author_kind": "agent", "content": "A person will reply" }));
+		let ran = desk_turn(ticket.clone(), &["add_note"], 100_000, None).await;
+		assert!(ran.called(media::TOOL));
+		ticket.as_object_mut().unwrap().remove("filing_only");
+		let ran = desk_turn(ticket, &["add_note"], 100_000, None).await;
+		assert!(!ran.called(media::TOOL));
+	}
+
+	#[tokio::test]
+	async fn a_filing_turn_over_budget_is_told_to_file_not_to_reply() {
+		let ran =
+			desk_turn(staff_ticket(), &["search_issues", "file_issue"], 1, None).await;
+		let last = ran.bodies.last().unwrap()["messages"].to_string();
+		assert!(last.contains(FILE_NOW_NOTE));
+		assert!(!last.contains(LAST_STEP_NOTE));
+		assert!(ran.called("support_agent_file_issue"));
+	}
+
+	#[tokio::test]
+	async fn a_write_refused_as_filing_only_does_not_fail_the_turn() {
+		let mut ticket = staff_ticket();
+		ticket.as_object_mut().unwrap().remove("filing_only");
+		let ran = desk_turn(
+			ticket,
+			&["reply", "hand_off", "file_issue"],
+			100_000,
+			Some(("support_agent_reply", 409, "filing_only")),
+		)
+		.await;
+		assert_eq!(ran.disposition, Disposition::Done);
+		assert!(!ran.called("support_agent_handoff"));
+		assert!(ran.called("support_agent_file_issue"));
+		assert_eq!(ran.ended[0]["outcome"], "noted");
+	}
+
+	#[tokio::test]
+	async fn a_request_for_a_person_is_never_closed_as_a_thank_you() {
+		let mut ticket = json!({
+			"mode": "send",
+			"owner": "agent",
+			"messages": [{
+				"author_kind": "contact",
+				"content": "human",
+				"triage": "classify"
+			}]
+		});
+		let ran = desk_turn(ticket.clone(), &["reply"], 100_000, None).await;
+		assert_eq!(ran.ended[0]["outcome"], "ack");
+		ticket["asked_for_person"] = json!(true);
+		let ran = desk_turn(ticket.clone(), &["reply"], 100_000, None).await;
+		assert_eq!(ran.ended[0]["outcome"], "replied");
+		ticket["category"] = json!("bug");
+		ticket["messages"][0]["triage"] = json!("run");
+		let ran = desk_turn(ticket.clone(), &["reply"], 100_000, None).await;
+		assert!(!ran.called(MACROS));
+		ticket["asked_for_person"] = json!(false);
+		let ran = desk_turn(ticket, &["reply"], 100_000, None).await;
+		assert!(ran.called(MACROS));
 	}
 }

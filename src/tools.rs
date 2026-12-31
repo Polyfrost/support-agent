@@ -91,6 +91,32 @@ const ROUTED: &[(&str, &str)] = &[
 	("record_kb_gap", "support_agent_kb_gap"),
 ];
 
+/// What a turn may do when staff have the ticket and only the bug is left to file.
+const FILING_TOOLS: &[&str] = &[
+	"read_log",
+	"search_articles",
+	"read_article",
+	"release_notes",
+	"search_issues",
+	"search_findings",
+	"read_findings",
+	"write_findings",
+	"add_note",
+	"file_issue",
+	"link_issue",
+];
+
+pub fn allowed_when_filing(name: &str) -> bool {
+	FILING_TOOLS.contains(&name) || LOCAL_TOOLS.contains(&name)
+}
+
+pub fn for_filing(mut offered: Value) -> Value {
+	if let Some(all) = offered.as_array_mut() {
+		all.retain(|tool| tool["name"].as_str().is_some_and(allowed_when_filing));
+	}
+	offered
+}
+
 pub fn offered(definitions: &Value, backend: &HashSet<String>) -> Value {
 	let Some(all) = definitions.as_array() else {
 		return definitions.clone();
@@ -555,8 +581,8 @@ pub fn definitions() -> Value {
 		tool(
 			"file_issue",
 			"File a bug as a GitHub issue in a project's repo. Issues are public: no \
-			 names, IDs, server addresses or chat lines, and quote logs only from the \
-			 redacted text. Write in English and describe the problem without proposing \
+			 names, IDs, server addresses, chat lines or links to profiles, logs or \
+			 attachments, and quote logs only from the redacted text. Write in English and describe the problem without proposing \
 			 a fix. Once it's filed, that problem is done as bug_filed; a draft isn't \
 			 filed yet.",
 			object(
@@ -569,7 +595,7 @@ pub fn definitions() -> Value {
 							"steps": {"type": "array", "items": {"type": "string"}, "description": "The steps in order, one per item, or a single \"Unknown\". Only steps the player gave or the log shows."},
 							"expected": {"type": "string"},
 							"actual": {"type": "string"},
-							"versions": {"type": "string", "description": "Project, Minecraft, loader, OS, Java, renderer, GPU and launcher versions."},
+							"versions": {"type": "string", "description": "Project, Minecraft, loader, OS, Java, renderer, GPU and launcher versions. Write \"Unknown\" for the ones nobody gave."},
 							"logs": {"type": "string", "description": "Up to 100 lines quoted from the redacted log."},
 							"log_attachment_id": {"type": "string", "description": "The log file these lines come from, from <attachments>."},
 							"problem_areas": {"type": "string", "description": "Optional rough pointers: a class, feature or mixin."}
@@ -805,13 +831,10 @@ pub fn route(name: &str, input: &Value, ticket_id: Uuid, turn_id: Uuid) -> Optio
 			"support_agent_reply",
 			ticket_id,
 			turn_id,
-			pick(input, &[
-				"content",
-				"macro_id",
-				"article_id",
-				"links",
-				"offers_fix"
-			]),
+			pick(
+				input,
+				&["content", "macro_id", "article_id", "links", "offers_fix"],
+			),
 			Kind::Reply,
 		),
 		"add_note" => ticket_write(
@@ -945,9 +968,13 @@ mod tests {
 			"reason": "Intel's own driver page",
 			"suggest_site": true
 		}]);
-		let input = json!({ "content": "[here](https://www.intel.com/x)", "links": links });
+		let input =
+			json!({ "content": "[here](https://www.intel.com/x)", "links": links });
 		let route = route("reply", &input, Uuid::nil(), Uuid::nil());
-		assert_eq!(route.map(|route| route.arguments["body"]["links"].clone()), Some(links));
+		assert_eq!(
+			route.map(|route| route.arguments["body"]["links"].clone()),
+			Some(links)
+		);
 	}
 
 	#[test]

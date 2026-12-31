@@ -73,7 +73,7 @@ support-agent eval --dataset tickets.jsonl --library library.json --baseline liv
 - `--model live` calls the Claude API with `SUPPORT_AGENT_EVAL_KEY`, the eval organization's key. `SUPPORT_AGENT_ANTHROPIC_URL`, `SUPPORT_AGENT_PERSONAS` and `SUPPORT_AGENT_OPUS_EFFORT` work as above.
 - `--main-model` picks the model turns run on: `haiku`, `sonnet` (the default), `opus` or a full model ID. `--prompt-version` picks any prompt version this build holds, the newest by default. Both go into the results and the recorded run as `main_model` and `prompt_version`.
 - It draws 2,000 tickets by default, spread by root cause and week (`--sample`, `--seed`). The same seed always draws the same tickets.
-- Each ticket gets one turn on its first player messages and files.
+- Each ticket gets one turn on its first player messages and files. A ticket that only asks for a person runs with `asked_for_person`; one with a human-only keyword goes to a person without a turn.
 - `--regression-set backend` adds every case in the regression set, pulled from plus-backend's export with `SUPPORT_AGENT_BACKEND_URL` and `SUPPORT_AGENT_TOKEN`. `--regression-set <file>` reads an exported file instead, so it works offline. `--record regression` pulls from the backend unless you pass a file. These cases are never sampled out, and with `--baseline` a case the baseline passes but this run fails counts as a drop.
 
 Every ticket is checked on:
@@ -138,9 +138,11 @@ Ctrl+C, SIGTERM on Linux or Ctrl+Break on Windows. Running turns get the grace p
 2. Short follow-ups ("thanks", "ok") get a cheap ACK/RUN check on Haiku, and the turn ends there when nothing needs an answer.
 3. A first message that fits a canned reply gets a Haiku macro pick.
 4. New logs and crash reports are read by Haiku into a short digest. The backend screens each digest before Sonnet sees it.
-5. Sonnet works the ticket with the agent tools, and can move the turn to Opus when it's stuck. A turn sends at most one reply. Each lookup gets at most 90 seconds and always leaves a minute of the turn for the reply; one that runs over tells the model to try something else. A turn that still runs out of time mostly waiting on tools counts for the ticket but not toward the circuit breaker.
-6. On a daily check (a wake whose only reason is `audit`), a reply or file request goes out only when the model says which promise was broken.
-7. Usage and cost go back to the backend after every model call. The thinking summary, any text and a short label for each tool go to `support_agent_progress` for staff. The main model call is streamed, so thinking and text go out a paragraph at a time while it still writes. Those calls run beside the turn and are dropped when the backend is slow or lacks the tool.
+5. Sonnet works the ticket with the agent tools, files a bug as soon as its steps are clear (a log comes first only for crashes, failed launches, performance and bugs with no known trigger), and can move the turn to Opus when it's stuck. A turn sends at most one reply. Each lookup gets at most 90 seconds and always leaves a minute of the turn for the reply; one that runs over tells the model to try something else. A turn that still runs out of time mostly waiting on tools counts for the ticket but not toward the circuit breaker.
+6. When the player asked for a person before the agent's first reply, the backend can give it that one turn (`asked_for_person`). It skips the ACK check and the macro pick, answers the problem or asks what's wrong, and says a person can still take over.
+7. When staff have the ticket and its bug isn't on GitHub yet, the backend can offer a filing turn (wake reason `file_bug`, `filing_only` on the ticket). The model gets only the read tools, findings, notes, `file_issue` and `link_issue`, runs at low effort with the steps in `src/prompts/filing.txt`, and ends without a reply or a handoff. A filing turn that fails is reported with `skip_breaker`, and the backend decides whether to offer it again.
+8. On a daily check (a wake whose only reason is `audit`), a reply or file request goes out only when the model says which promise was broken.
+9. Usage and cost go back to the backend after every model call. The thinking summary, any text and a short label for each tool go to `support_agent_progress` for staff. The main model call is streamed, so thinking and text go out a paragraph at a time while it still writes. Those calls run beside the turn and are dropped when the backend is slow or lacks the tool.
 
 When a key's organization runs out of credit, the turn tells the backend and retries once on the next key.
 
