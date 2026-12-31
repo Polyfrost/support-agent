@@ -1711,17 +1711,12 @@ impl Turn<'_> {
 	}
 
 	async fn body(&mut self) -> Result<Outcome, TurnError> {
-		match self.attempt().await {
-			Err(TurnError::Balance) => {
-				self.switch_key().await?;
-				match self.attempt().await {
-					Err(TurnError::Balance) => Err(TurnError::Failed(
-						"the next key ran out of credit too".to_owned(),
-					)),
-					other => other,
-				}
+		// The backend never hands out a key it was told is empty, so this ends.
+		loop {
+			match self.attempt().await {
+				Err(TurnError::Balance) => self.switch_key().await?,
+				other => return other,
 			}
-			other => other,
 		}
 	}
 
@@ -2099,7 +2094,7 @@ mod tests {
 
 	struct KeepsReading {
 		answers: bool,
-		key_empty_on: Option<u32>,
+		key_empty_on: &'static [u32],
 		calls: Mutex<u32>,
 	}
 
@@ -2118,7 +2113,7 @@ mod tests {
 			} else {
 				let mut calls = self.calls.lock().unwrap();
 				*calls += 1;
-				if self.key_empty_on == Some(*calls) {
+				if self.key_empty_on.contains(&*calls) {
 					return Err(CallError::Balance);
 				}
 				let nudged = body["messages"].to_string().contains(LAST_STEP_NOTE);
@@ -2146,7 +2141,7 @@ mod tests {
 	async fn whisper_turn(
 		answers: bool,
 		budget: u64,
-		key_empty_on: Option<u32>,
+		key_empty_on: &'static [u32],
 		progress: bool,
 	) -> (u32, Vec<Value>, Vec<Value>) {
 		let mut tools: HashSet<String> = [
@@ -2195,27 +2190,27 @@ mod tests {
 
 	#[tokio::test]
 	async fn a_whisper_turn_over_budget_is_told_to_reply_before_it_stops() {
-		let (calls, outcomes, steps) = whisper_turn(true, 1, None, false).await;
+		let (calls, outcomes, steps) = whisper_turn(true, 1, &[], false).await;
 		assert_eq!((calls, outcomes), (3, vec![json!("replied")]));
 		assert!(steps.is_empty());
-		let (calls, outcomes, _) = whisper_turn(true, 0, None, false).await;
+		let (calls, outcomes, _) = whisper_turn(true, 0, &[], false).await;
 		assert_eq!((calls, outcomes), (2, vec![json!("replied")]));
-		let (calls, outcomes, _) = whisper_turn(false, 1, None, false).await;
+		let (calls, outcomes, _) = whisper_turn(false, 1, &[], false).await;
 		assert_eq!(calls, 3);
 		assert_ne!(outcomes, [json!("replied")]);
 	}
 
 	#[tokio::test]
 	async fn a_key_running_dry_over_budget_still_leaves_room_to_reply() {
-		for (empty_on, expected) in [(2, 4), (3, 5)] {
-			let (calls, outcomes, _) = whisper_turn(true, 1, Some(empty_on), false).await;
+		for (empty_on, expected) in [(&[2][..], 4), (&[3], 5), (&[2, 3], 5)] {
+			let (calls, outcomes, _) = whisper_turn(true, 1, empty_on, false).await;
 			assert_eq!((calls, outcomes), (expected, vec![json!("replied")]));
 		}
 	}
 
 	#[tokio::test]
 	async fn staff_see_the_thinking_and_the_tools_in_order() {
-		let (_, outcomes, steps) = whisper_turn(true, 15, None, true).await;
+		let (_, outcomes, steps) = whisper_turn(true, 15, &[], true).await;
 		assert_eq!(outcomes, [json!("replied")]);
 		let seen: Vec<_> = steps
 			.iter()
