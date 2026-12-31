@@ -787,7 +787,7 @@ impl Stub for ReplayStub {
 			}
 			PROGRESS => Ok(json!({})),
 			"support_agent_key_empty" => {
-				Err(failure(503, "agent_paused", "Every key is out of credit"))
+				Err(failure(503, "eval_key_empty", "The eval key is out of credit"))
 			}
 			"screen_support_agent_digest" => Ok(json!({
 				"clean": true,
