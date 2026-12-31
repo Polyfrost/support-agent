@@ -1821,7 +1821,6 @@ pub async fn run(
 	ticket_id: Uuid,
 	wake: Option<String>,
 ) -> Disposition {
-	agent.keepalive.forget(ticket_id);
 	let started = match agent
 		.backend
 		.call("start_support_agent_turn", json!({ "id": ticket_id }))
@@ -1939,7 +1938,7 @@ pub async fn run(
 	{
 		agent
 			.keepalive
-			.remember(ticket_id, &turn.key_ref, model, body, started_at);
+			.remember(&turn.key_ref, model, body, started_at);
 	}
 	match result {
 		Ok(outcome) => {
