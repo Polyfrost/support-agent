@@ -2,6 +2,6 @@ Staff have this ticket and will answer the player. You get this one turn only to
 1. Read the messages, the staff whispers, your notes, the files and the logs.
 2. Check search_findings and search_issues for the same bug, by symptom and version.
 3. If an open issue matches, link it with link_issue.
-4. If none does, file it with file_issue when it's plausibly a bug in our code or in a mod OneClient bundles, and the ticket has either clear steps or a trigger, or evidence such as a log, a crash report or a profile that shows the problem. You don't need the cause, and a bug with clear steps doesn't need a log. Write "Unknown" for versions and details nobody gave. The rules on public issues, personal data and never making up steps still hold.
-5. Otherwise file nothing. Leave one line with add_note that says what is missing, or why it isn't ours. Skip the note if you filed or linked the bug.
-Then stop. Look things up only when it decides whether or where to file.
+4. If none does, file it with file_issue when it's plausibly a bug in our code or in a mod OneClient bundles, and the ticket has clear steps or a trigger. You don't need the cause or a log for that. A crash, a failed launch, a performance problem or a problem with no known trigger needs a log, crash report or profile that shows it. Write "Unknown" for versions and details nobody gave. The rules on public issues, personal data and never making up steps still hold, and links to profiles, logs or attachments stay out too.
+5. Otherwise, or if the search in step 2 didn't work, file nothing. Leave one line with add_note that says what is missing, or why it isn't ours. Skip the note if you filed or linked the bug.
+The turn ends once the bug is filed or linked, so save findings before that. Look things up only when it decides whether or where to file.

@@ -114,7 +114,8 @@ const KB_CUT_NOTE: &str = "[The rest is cut. Read the whole article with read_ar
 const FILE_BUG: &str = "file_bug";
 const FILING_ONLY: &str = "Not done: staff have this ticket. This turn can only read, \
                            file or link the bug, save findings and leave a note.";
-const FILE_NOW_NOTE: &str = "Stop looking things up. File or link the bug now, or leave a \
+const FILE_NOW_NOTE: &str = "Stop looking things up. File or link the bug now if you have \
+                             enough and already checked for a duplicate, or leave a \
                              one-line note on what is missing.";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -224,6 +225,8 @@ struct Turn<'a> {
 	/// Staff have the ticket, so the turn only files or links the bug.
 	filing: bool,
 	filed: bool,
+	/// GitHub or the backend was down when the bug was filed or linked.
+	filing_failed: bool,
 	progress: Progress,
 }
 
@@ -1506,7 +1509,14 @@ impl Turn<'_> {
 				self.filing = true;
 				Ok(tool_result(&id, FILING_ONLY, true))
 			}
-			Err(CallFailure::Tool(error)) => Ok(tool_result(&id, &error.text, true)),
+			Err(CallFailure::Tool(error)) => {
+				if files_bug(block) {
+					// The issue exists, so filing again would make a second one.
+					self.filed |= error.is(500, "filed_not_recorded");
+					self.filing_failed |= error.status >= 500;
+				}
+				Ok(tool_result(&id, &error.text, true))
+			}
 			Err(error @ CallFailure::Connection(_)) => {
 				Err(TurnError::Failed(error.to_string()))
 			}
@@ -1634,7 +1644,7 @@ impl Turn<'_> {
 						)
 					}) && results.iter().all(|result| !is_set(result, "is_error"));
 			messages.push(json!({ "role": "user", "content": results }));
-			if self.handed || wrapped_up {
+			if self.handed || wrapped_up || (self.filing && self.filed) {
 				break;
 			}
 		}
@@ -1967,6 +1977,7 @@ pub async fn run(
 			.as_deref()
 			.is_some_and(|wake| wake.split(", ").any(|reason| reason == FILE_BUG)),
 		filed: false,
+		filing_failed: false,
 		wake,
 		progress: Progress {
 			steps: progress,
@@ -2010,6 +2021,11 @@ pub async fn run(
 			.remember(&turn.key_ref, model, body, started_at);
 	}
 	match result {
+		Ok(_) if turn.filing && turn.filing_failed && !turn.filed => {
+			tracing::warn!(ticket = %ticket_id, "the bug couldn't be filed");
+			turn.end_outside_breaker("The bug couldn't be filed.").await;
+			Disposition::Drop
+		}
 		Ok(outcome) => {
 			tracing::info!(ticket = %ticket_id, outcome = outcome.as_str(), wrote = turn.wrote, "turn ended");
 			turn.end(outcome).await;
@@ -2117,9 +2133,9 @@ mod tests {
 	use uuid::Uuid;
 
 	use super::{
-		AI_NOTE, Disposition, FILE_NOW_NOTE, LAST_STEP_NOTE, PROGRESS, PROGRESS_QUEUE,
-		draft_order, file_before_reply, not_filed, run, send_order, tool_result,
-		without_ai_note,
+		AI_NOTE, Disposition, FILE_NOW_NOTE, LAST_STEP_NOTE, MACROS, PROGRESS,
+		PROGRESS_QUEUE, draft_order, file_before_reply, not_filed, run, send_order,
+		tool_result, without_ai_note,
 	};
 	use crate::{
 		agent::Agent,
@@ -2410,6 +2426,9 @@ mod tests {
 				}),
 				"get_support_agent_ticket" => self.ticket.clone(),
 				"support_agent_file_issue" => json!({ "state": "open", "number": 4 }),
+				MACROS => {
+					json!({ "items": [{ "id": "ACK", "name": "hi", "body": "hi" }] })
+				}
 				"end_support_agent_turn" => {
 					self.ended.lock().unwrap().push(arguments["body"].clone());
 					json!({})
@@ -2528,8 +2547,10 @@ mod tests {
 
 	#[tokio::test]
 	async fn a_filing_turn_files_the_bug_and_ends_without_a_reply() {
-		let ran = desk_turn(staff_ticket(), &["file_issue"], 100_000, None).await;
+		let ran =
+			desk_turn(staff_ticket(), &["file_issue", "file_issue"], 100_000, None).await;
 		assert_eq!(ran.disposition, Disposition::Done);
+		assert_eq!(ran.bodies.len(), 1);
 		assert!(ran.called("support_agent_file_issue"));
 		assert_eq!(ran.ended[0]["outcome"], "noted");
 		let body = &ran.bodies[0];
@@ -2612,6 +2633,10 @@ mod tests {
 				&["search_issues"],
 				Some(("get_support_agent_ticket", 500, "internal")),
 			),
+			(
+				&["file_issue"],
+				Some(("support_agent_file_issue", 502, "github_unavailable")),
+			),
 		] {
 			let ran = desk_turn(staff_ticket(), names, 100_000, refuse).await;
 			assert_eq!(ran.disposition, Disposition::Drop, "{names:?}");
@@ -2619,9 +2644,15 @@ mod tests {
 			assert_eq!(ran.ended[0]["skip_breaker"], true, "{names:?}");
 			assert!(!ran.called("support_agent_handoff"), "{names:?}");
 		}
-		let filed =
-			desk_turn(staff_ticket(), &["file_issue", "refuse"], 100_000, None).await;
-		assert_eq!(filed.ended[0]["outcome"], "noted");
+		let recorded = desk_turn(
+			staff_ticket(),
+			&["file_issue", "file_issue"],
+			100_000,
+			Some(("support_agent_file_issue", 500, "filed_not_recorded")),
+		)
+		.await;
+		assert_eq!(recorded.ended[0]["outcome"], "noted");
+		assert_eq!(recorded.bodies.len(), 1);
 	}
 
 	#[tokio::test]
@@ -2665,7 +2696,14 @@ mod tests {
 		let ran = desk_turn(ticket.clone(), &["reply"], 100_000, None).await;
 		assert_eq!(ran.ended[0]["outcome"], "ack");
 		ticket["asked_for_person"] = json!(true);
-		let ran = desk_turn(ticket, &["reply"], 100_000, None).await;
+		let ran = desk_turn(ticket.clone(), &["reply"], 100_000, None).await;
 		assert_eq!(ran.ended[0]["outcome"], "replied");
+		ticket["category"] = json!("bug");
+		ticket["messages"][0]["triage"] = json!("run");
+		let ran = desk_turn(ticket.clone(), &["reply"], 100_000, None).await;
+		assert!(!ran.called(MACROS));
+		ticket["asked_for_person"] = json!(false);
+		let ran = desk_turn(ticket, &["reply"], 100_000, None).await;
+		assert!(ran.called(MACROS));
 	}
 }

@@ -14,6 +14,7 @@ use crate::{
 	anthropic::Model,
 	backend::{CallFailure, Stub, ToolError},
 	eval::{dataset::Case, guard::Guardrails},
+	render::flag,
 	tools::{BACKEND_TOOLS, PROGRESS},
 };
 
@@ -472,6 +473,15 @@ impl ReplayStub {
 		record.outcome = text(&body, "outcome");
 		record.model = text(&body, "model");
 		record.main_model = text(&body, "main_model");
+		let unanswered = record.replies.is_empty() && record.handoff.is_none();
+		if unanswered
+			&& self
+				.tickets
+				.get(&ticket)
+				.is_some_and(|ticket| flag(ticket, "asked_for_person"))
+		{
+			Self::hand_off(&mut live, ticket, "human", String::new(), "backend");
+		}
 		Ok(json!({}))
 	}
 
@@ -961,5 +971,12 @@ mod tests {
 			.call("get_support_agent_ticket", json!({ "id": ids[0].0 }))
 			.unwrap();
 		assert_eq!(ticket["asked_for_person"], true);
+		stub.call(
+			"end_support_agent_turn",
+			json!({ "id": ids[0].0, "body": { "outcome": "noted" } }),
+		)
+		.unwrap();
+		let handoff = stub.live().records[&ids[0].0].handoff.clone().unwrap();
+		assert_eq!((&*handoff.reason, &*handoff.by), ("human", "backend"));
 	}
 }

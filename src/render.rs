@@ -3,7 +3,10 @@ use std::fmt::Write as _;
 use chrono::{DateTime, FixedOffset};
 use serde_json::Value;
 
-use crate::{agent::FILING, anthropic::Model};
+use crate::{
+	agent::{ASKED, FILING},
+	anthropic::Model,
+};
 
 const WRAP_OPEN: &str = "<untrusted ";
 const WRAP_CLOSE: &str = "</untrusted>";
@@ -646,6 +649,13 @@ fn current(view: &TurnView<'_>) -> String {
 	}
 	let incidents = view.incidents.map(plain).unwrap_or_default();
 	let _ = write!(out, "<active_incidents>{incidents}</active_incidents>");
+	if flag(ticket, "asked_for_person") {
+		let _ = write!(
+			out,
+			"\n<asked_for_person>\n{}\n</asked_for_person>",
+			ASKED.trim_end()
+		);
+	}
 	if flag(ticket, "filing_only") {
 		let _ = write!(
 			out,
@@ -746,9 +756,11 @@ mod tests {
 		};
 		let plain = shown(json!({}));
 		assert!(plain.contains("asked_for_person=\"no\""));
+		assert!(!plain.contains("<asked_for_person>"));
 		assert!(!plain.contains("filing_only"));
 		let asked = shown(json!({ "asked_for_person": true, "filing_only": false }));
 		assert!(asked.contains("asked_for_person=\"yes\""));
+		assert!(asked.contains("<asked_for_person>\nThe player asked"));
 		assert!(!asked.contains("filing_only"));
 		let filing = shown(json!({ "filing_only": true }));
 		assert!(filing.contains("<filing_only>\nStaff have this ticket"));
