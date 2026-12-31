@@ -228,6 +228,7 @@ struct Turn<'a> {
 	filed: bool,
 	/// GitHub or the backend was down when the bug was filed or linked.
 	filing_failed: bool,
+	noted: bool,
 	progress: Progress,
 }
 
@@ -1500,6 +1501,7 @@ impl Turn<'_> {
 					Kind::Read => {}
 				}
 				self.filed |= files_bug(block);
+				self.noted |= name == "add_note";
 				if name == "update_ticket" && is_set(&input, "agent_notes") {
 					self.notes_written = true;
 				}
@@ -1696,7 +1698,10 @@ impl Turn<'_> {
 		} else {
 			agent.media_seen.lock().map_or_else(
 				|_| Vec::new(),
-				|seen| media::wanted(&ticket, |id| seen.contains(id)),
+				|seen| {
+					// A filing turn needs the clip of the bug, even an old one.
+					media::wanted(&ticket, |id| !self.filing && seen.contains(id))
+				},
 			)
 		};
 		let new_media = !wanted.is_empty() && agent.backend.has_tool(media::TOOL).await;
@@ -1750,7 +1755,7 @@ impl Turn<'_> {
 				loaded.blocks,
 			)
 			.await?;
-		if self.filing && !self.filed && (self.filing_failed || !self.wrote) {
+		if self.filing && !self.filed && (self.filing_failed || !self.noted) {
 			return Err(TurnError::Failed(
 				"the filing turn left no issue, link or note".to_owned(),
 			));
@@ -1993,6 +1998,7 @@ pub async fn run(
 			.is_some_and(|wake| wake.split(", ").any(|reason| reason == FILE_BUG)),
 		filed: false,
 		filing_failed: false,
+		noted: false,
 		wake,
 		progress: Progress {
 			steps: progress,
@@ -2152,6 +2158,7 @@ mod tests {
 		anthropic::{Anthropic, CallError, FakeModel, Message, Model, Usage},
 		backend::{Backend, CallFailure, Stub, ToolError},
 		eval::eval_config,
+		media,
 		tools::BACKEND_TOOLS,
 	};
 
@@ -2537,6 +2544,7 @@ mod tests {
 			http,
 			Uuid::now_v7(),
 		);
+		agent.media_seen.lock().unwrap().insert("clip".to_owned());
 		let wake = desk.ticket["filing_only"]
 			.as_bool()
 			.map(|_| "file_bug".to_owned());
@@ -2652,6 +2660,7 @@ mod tests {
 				Some(("get_support_agent_ticket", 500, "internal")),
 			),
 			(&["search_issues"], None),
+			(&["write_findings"], None),
 			(&["add_note"], Some(("support_agent_note", 500, "internal"))),
 			(
 				&["file_issue+file_issue"],
@@ -2684,6 +2693,22 @@ mod tests {
 		)
 		.await;
 		assert_eq!(replayed.ended[0]["outcome"], "noted");
+	}
+
+	#[tokio::test]
+	async fn a_filing_turn_looks_at_a_clip_shown_before() {
+		let mut ticket = staff_ticket();
+		ticket["attachments"] = json!([{ "id": "clip", "content_type": "video/mp4", "file_name": "bug.mp4" }]);
+		ticket["messages"][0]["attachment_ids"] = json!(["clip"]);
+		ticket["messages"]
+			.as_array_mut()
+			.unwrap()
+			.push(json!({ "author_kind": "agent", "content": "A person will reply" }));
+		let ran = desk_turn(ticket.clone(), &["add_note"], 100_000, None).await;
+		assert!(ran.called(media::TOOL));
+		ticket.as_object_mut().unwrap().remove("filing_only");
+		let ran = desk_turn(ticket, &["add_note"], 100_000, None).await;
+		assert!(!ran.called(media::TOOL));
 	}
 
 	#[tokio::test]
