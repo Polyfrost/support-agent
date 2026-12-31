@@ -228,6 +228,8 @@ struct Turn<'a> {
 	filed: bool,
 	/// GitHub or the backend was down when the bug was filed or linked.
 	filing_failed: bool,
+	/// The last search for a duplicate got no answer.
+	search_down: bool,
 	noted: bool,
 	progress: Progress,
 }
@@ -1483,12 +1485,17 @@ impl Turn<'_> {
 			{
 				Ok(called) => called,
 				Err(slow) => {
+					self.search_down |= name == "search_issues";
 					return Ok(tool_result(&id, slow.note(self.filing), true));
 				}
 			}
 		} else {
 			agent.backend.call(route.tool, route.arguments).await
 		};
+		if name == "search_issues" {
+			self.search_down =
+				matches!(&called, Err(CallFailure::Tool(error)) if error.status >= 500);
+		}
 		match called {
 			Ok(mut value) => {
 				if name == "search_articles" {
@@ -1755,7 +1762,10 @@ impl Turn<'_> {
 				loaded.blocks,
 			)
 			.await?;
-		if self.filing && !self.filed && (self.filing_failed || !self.noted) {
+		if self.filing
+			&& !self.filed
+			&& (self.filing_failed || self.search_down || !self.noted)
+		{
 			return Err(TurnError::Failed(
 				"the filing turn left no issue, link or note".to_owned(),
 			));
@@ -1998,6 +2008,7 @@ pub async fn run(
 			.is_some_and(|wake| wake.split(", ").any(|reason| reason == FILE_BUG)),
 		filed: false,
 		filing_failed: false,
+		search_down: false,
 		noted: false,
 		wake,
 		progress: Progress {
@@ -2487,7 +2498,7 @@ mod tests {
 					message.content = name
 						.split('+')
 						.map(|name| {
-							json!({ "type": "tool_use", "id": "x", "name": name, "input": { "q": "x" } })
+							json!({ "type": "tool_use", "id": "x", "name": name, "input": { "q": "x", "key": "x", "content": "x" } })
 						})
 						.collect();
 				}
@@ -2661,6 +2672,10 @@ mod tests {
 			),
 			(&["search_issues"], None),
 			(&["write_findings"], None),
+			(
+				&["search_issues", "add_note"],
+				Some(("support_agent_search_issues", 502, "github_unavailable")),
+			),
 			(&["add_note"], Some(("support_agent_note", 500, "internal"))),
 			(
 				&["file_issue+file_issue"],
@@ -2673,6 +2688,9 @@ mod tests {
 			assert_eq!(ran.ended[0]["skip_breaker"], true, "{names:?}");
 			assert!(!ran.called("support_agent_handoff"), "{names:?}");
 			assert!(ran.count("support_agent_file_issue") <= 1, "{names:?}");
+			if names == ["write_findings"] {
+				assert!(ran.called("support_agent_write_findings"));
+			}
 		}
 		let recorded = desk_turn(
 			staff_ticket(),
