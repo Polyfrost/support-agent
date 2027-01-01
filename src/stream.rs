@@ -22,6 +22,8 @@ pub type OnStep<'a> = &'a mut (dyn FnMut(Step<'_>) + Send);
 pub enum Broken {
 	Api(ErrorDetail),
 	Transport(String),
+	/// A whole response that doesn't parse. Asking again would pay for it twice.
+	Unreadable(String),
 }
 
 fn kind(block: &Value) -> &str {
@@ -210,7 +212,7 @@ impl Assembler {
 		self.message
 			.insert("content".to_owned(), Value::Array(self.content));
 		Message::deserialize(Value::Object(self.message))
-			.map_err(|error| Broken::Transport(error.to_string()))
+			.map_err(|error| Broken::Unreadable(error.to_string()))
 	}
 }
 
