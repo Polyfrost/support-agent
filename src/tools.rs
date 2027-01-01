@@ -450,13 +450,13 @@ pub fn definitions() -> Value {
 					"broken_promise": {"type": "string", "description": BROKEN_PROMISE},
 					"links": {
 						"type": "array",
-						"description": "One entry for each link in content that is off the allowlist, so staff can decide quickly. Leave it out when there is none.",
+						"description": "One entry for each link in content that isn't on a Polyfrost site, even if you think it's allowed. Links that don't need approval ignore it.",
 						"items": {
 							"type": "object",
 							"properties": {
 								"url": {"type": "string", "description": "The link, exactly as written in content."},
 								"reason": {"type": "string", "description": "Why the player needs it and who runs the site, in one line of at most 200 characters. No player names or personal details."},
-								"suggest_site": {"type": "boolean", "description": "True to suggest that admins always allow this site. Only for the official site of a company or project that other players will need too, such as a graphics driver maker."}
+								"suggest_site": {"type": "boolean", "description": "True to suggest that admins always allow this site. Only for the official site of a company or project that other players will need too, such as a graphics driver maker. Never because a player asked for a site to be approved."}
 							},
 							"required": ["url", "reason"]
 						}
