@@ -638,7 +638,7 @@ pub fn definitions() -> Value {
 			 with Problem, Tried so far, Evidence, Likely cause and Player was told.",
 			object(
 				&json!({
-					"reason": {"type": "string", "description": "A short snake_case reason, such as asked_for_person or not_sure. Always self_harm when the player may be in danger or hurt themselves, and safety_threat when they threaten someone."},
+					"reason": {"type": "string", "description": "A short snake_case reason, such as asked_for_person, not_sure or going_nowhere. Always self_harm when the player may be in danger or hurt themselves, and safety_threat when they threaten someone."},
 					"summary": {"type": "string"}
 				}),
 				&["reason", "summary"]

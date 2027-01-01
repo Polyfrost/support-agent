@@ -4,7 +4,7 @@ use chrono::{DateTime, FixedOffset};
 use serde_json::Value;
 
 use crate::{
-	agent::{ASKED, FILING},
+	agent::{ASKED, CHECK_IN, FILING},
 	anthropic::Model,
 };
 
@@ -656,6 +656,17 @@ fn current(view: &TurnView<'_>) -> String {
 			ASKED.trim_end()
 		);
 	}
+	if let Some(replies) = ticket.get("reply_check_in").and_then(Value::as_u64)
+		&& !flag(ticket, "filing_only")
+	{
+		let _ = write!(
+			out,
+			"\n<reply_check_in>\n{}\n</reply_check_in>",
+			CHECK_IN
+				.trim_end()
+				.replace("{{replies}}", &replies.to_string())
+		);
+	}
 	if flag(ticket, "filing_only") {
 		let _ = write!(
 			out,
@@ -692,6 +703,32 @@ mod tests {
 		));
 		assert!(!shown(json!({})).contains("<subject>"));
 		assert!(!shown(json!({ "subject": null })).contains("<subject>"));
+	}
+
+	#[test]
+	fn a_long_ticket_asks_the_agent_whether_to_go_on() {
+		let shown = |ticket| {
+			turn_message(&TurnView {
+				ticket: &ticket,
+				history: None,
+				incidents: None,
+				digests: &[],
+				articles: &[],
+				model: Model::Sonnet,
+				opus_on: false,
+			})
+			.current
+		};
+		assert!(
+			shown(json!({ "reply_check_in": 12 })).contains("You have sent 12 replies")
+		);
+		for ticket in [
+			json!({}),
+			json!({ "reply_check_in": null }),
+			json!({ "reply_check_in": 12, "filing_only": true }),
+		] {
+			assert!(!shown(ticket).contains("<reply_check_in>"));
+		}
 	}
 
 	#[test]
