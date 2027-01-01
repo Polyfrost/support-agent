@@ -5,7 +5,7 @@ use futures::future::{join_all, join3};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::{
-	sync::mpsc,
+	sync::{mpsc, watch},
 	time::{Instant, timeout, timeout_at},
 };
 use uuid::Uuid;
@@ -232,6 +232,7 @@ struct Turn<'a> {
 	search_down: bool,
 	noted: bool,
 	progress: Progress,
+	lost: watch::Receiver<bool>,
 }
 
 #[derive(Clone)]
@@ -257,10 +258,36 @@ impl Progress {
 }
 
 /// Sends the steps one at a time, away from the turn, so a slow backend only
-/// costs steps.
-async fn send_progress(agent: Arc<Agent>, mut steps: mpsc::Receiver<Value>) {
+/// costs steps. An answer that the turn lost the ticket sets `lost`.
+async fn send_progress(
+	agent: Arc<Agent>,
+	mut steps: mpsc::Receiver<Value>,
+	lost: watch::Sender<bool>,
+) {
 	while let Some(step) = steps.recv().await {
-		let _ = timeout(PROGRESS_LIMIT, agent.backend.send_once(PROGRESS, step)).await;
+		let sent = timeout(PROGRESS_LIMIT, agent.backend.send_once(PROGRESS, step)).await;
+		if let Ok(Err(error)) = sent
+			&& ends_turn(&error)
+		{
+			lost.send_replace(true);
+			return;
+		}
+	}
+}
+
+/// Drops the work once the turn has lost the ticket. Not for writes, which have
+/// to finish once they're sent.
+async fn unless_lost<T>(
+	lost: &watch::Receiver<bool>,
+	work: impl Future<Output = T>,
+) -> Result<T, TurnError> {
+	let mut lost = lost.clone();
+	tokio::select! {
+		biased;
+		Ok(()) = async { lost.wait_for(|lost| *lost).await.map(drop) } => {
+			Err(TurnError::Stale)
+		}
+		done = work => Ok(done),
 	}
 }
 
@@ -636,6 +663,7 @@ struct Lookup<'a> {
 	deadline: Instant,
 	ticket_id: Uuid,
 	turn_id: Uuid,
+	lost: &'a watch::Receiver<bool>,
 }
 
 impl Lookup<'_> {
@@ -653,12 +681,11 @@ impl Lookup<'_> {
 			"system": [{ "type": "text", "text": system.trim_end() }],
 			"messages": [{ "role": "user", "content": user }]
 		});
-		let message = match self
+		let asked = self
 			.agent
 			.anthropic
-			.create(self.key_ref, &body, self.deadline)
-			.await
-		{
+			.create(self.key_ref, &body, self.deadline);
+		let message = match unless_lost(self.lost, asked).await? {
 			Ok(message) => message,
 			Err(CallError::Balance) => return Err(TurnError::Balance),
 			Err(error) => return Err(TurnError::Failed(error.to_string())),
@@ -881,12 +908,11 @@ impl Turn<'_> {
 			Step::Tool("reply") => progress.tool("Writing a reply"),
 			Step::Tool(_) => {}
 		};
-		match self
-			.agent
-			.anthropic
-			.stream(&self.key_ref, body, self.deadline, &mut on_step)
-			.await
-		{
+		let asked =
+			self.agent
+				.anthropic
+				.stream(&self.key_ref, body, self.deadline, &mut on_step);
+		match unless_lost(&self.lost, asked).await? {
 			Ok(message) => {
 				self.used_tokens += message.usage.prompt();
 				self.highest = self.highest.max(Some(model));
@@ -925,6 +951,7 @@ impl Turn<'_> {
 			deadline: self.deadline,
 			ticket_id: self.ticket_id,
 			turn_id: self.turn_id,
+			lost: &self.lost,
 		}
 	}
 
@@ -1283,21 +1310,24 @@ impl Turn<'_> {
 		body
 	}
 
-	async fn timed<T>(&mut self, work: impl Future<Output = T>) -> Result<T, Slow> {
+	async fn timed<T>(
+		&mut self,
+		work: impl Future<Output = T>,
+	) -> Result<Result<T, Slow>, TurnError> {
 		let limit = self
 			.deadline
 			.saturating_duration_since(Instant::now())
 			.saturating_sub(REPLY_RESERVE)
 			.min(TOOL_LIMIT);
 		if limit < MIN_TOOL_TIME {
-			return Err(Slow::NoTime);
+			return Ok(Err(Slow::NoTime));
 		}
 		let started = Instant::now();
 		self.tool_started = Some(started);
-		let done = timeout(limit, work).await;
+		let done = unless_lost(&self.lost, timeout(limit, work)).await;
 		self.tool_started = None;
 		self.tool_time += started.elapsed();
-		done.map_err(|_| Slow::TimedOut)
+		Ok(done?.map_err(|_| Slow::TimedOut))
 	}
 
 	fn audit_only(&self) -> bool {
@@ -1439,7 +1469,7 @@ impl Turn<'_> {
 					_ => agent.mods.decompile(&jar(), text("class")).await,
 				}
 			};
-			let result = match self.timed(work).await {
+			let result = match self.timed(work).await? {
 				Ok(result) => result,
 				Err(slow) => {
 					return Ok(tool_result(&id, slow.note(self.filing), true));
@@ -1481,7 +1511,7 @@ impl Turn<'_> {
 		let called = if route.kind == Kind::Read {
 			match self
 				.timed(agent.backend.call(route.tool, route.arguments))
-				.await
+				.await?
 			{
 				Ok(called) => called,
 				Err(slow) => {
@@ -1983,7 +2013,8 @@ pub async fn run(
 		});
 	let prompt_version = agent::prompt_version(started.prompt_version.as_deref());
 	let (progress, steps) = mpsc::channel(PROGRESS_QUEUE);
-	tokio::spawn(send_progress(agent.clone(), steps));
+	let (lose, lost) = watch::channel(false);
+	tokio::spawn(send_progress(agent.clone(), steps, lose));
 	let mut turn = Turn {
 		agent: &agent,
 		ticket_id,
@@ -2018,6 +2049,7 @@ pub async fn run(
 			ticket_id,
 			turn_id: started.turn_id,
 		},
+		lost,
 	};
 	tracing::info!(
 		ticket = %ticket_id,
@@ -2756,6 +2788,23 @@ mod tests {
 		assert!(!ran.called("support_agent_handoff"));
 		assert!(ran.called("support_agent_file_issue"));
 		assert_eq!(ran.ended[0]["outcome"], "noted");
+	}
+
+	#[tokio::test]
+	async fn a_pause_stops_the_turn_before_the_next_model_call() {
+		let ticket =
+			json!({ "mode": "send", "owner": "agent", "asked_for_person": true });
+		for (code, calls) in [("paused", 1), ("turn_stale", 1), ("too_busy", 3)] {
+			let ran = desk_turn(
+				ticket.clone(),
+				&["search_articles", "search_issues"],
+				100_000,
+				Some((PROGRESS, 409, code)),
+			)
+			.await;
+			assert_eq!(ran.bodies.len(), calls, "{code}");
+			assert_eq!(ran.ended.len(), 1, "{code}");
+		}
 	}
 
 	#[tokio::test]
