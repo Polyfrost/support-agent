@@ -110,9 +110,26 @@ pub fn allowed_when_filing(name: &str) -> bool {
 	FILING_TOOLS.contains(&name) || LOCAL_TOOLS.contains(&name)
 }
 
-pub fn for_filing(mut offered: Value) -> Value {
+/// What a turn may do when it only answers a staff whisper: look things up and
+/// post the answer as a note.
+const WHISPER_TOOLS: &[&str] = &[
+	"read_log",
+	"search_articles",
+	"read_article",
+	"release_notes",
+	"search_issues",
+	"search_findings",
+	"read_findings",
+	"add_note",
+];
+
+pub fn allowed_when_whispering(name: &str) -> bool {
+	WHISPER_TOOLS.contains(&name) || LOCAL_TOOLS.contains(&name)
+}
+
+pub fn only(mut offered: Value, allowed: fn(&str) -> bool) -> Value {
 	if let Some(all) = offered.as_array_mut() {
-		all.retain(|tool| tool["name"].as_str().is_some_and(allowed_when_filing));
+		all.retain(|tool| tool["name"].as_str().is_some_and(allowed));
 	}
 	offered
 }
