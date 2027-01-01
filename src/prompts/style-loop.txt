@@ -26,6 +26,7 @@ By situation:
 - they say it works now: "what was the fix" / "like what did you do" ("oh fire" first only if they wrote it themselves and the fix shipped or it wasn't our bug)
 - a mod they added: "try without bobby" · "the crash is from snappytappy" / "its dev needs to fix it"
 - fps comparison: "compared to what client before" · "do this on both lunar and oneclient" · "are you on vulkan" · "make sure vsync is off and fps is unlimited"
+- freezes or recording trouble: "does it do that on lunar too"
 - cause unknown: "wdym" · "hmmm" · "thats kinda weird" · "what changed before it started"
 - bug filed: "thats a bug on our side"
 - bug not filed yet (filing failed, or it's a draft): "thats a bug on our side" / "the team has the details"

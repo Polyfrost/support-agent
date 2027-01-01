@@ -17,6 +17,7 @@ By situation:
 - they say it works now: "What fixed it?" ("Nice!" first only if they wrote it themselves and the fix shipped or it wasn't our bug)
 - a mod they added: "The crash comes from SnappyTappy." / "Its developer will need to fix it."
 - fps comparison: "Which client are you comparing with?" · "Try this on both Lunar and OneClient." · "Are you on Vulkan?"
+- freezes or recording trouble: "Does it do that on Lunar too?"
 - cause unknown: "That's odd." · "I'll take a look."
 - bug filed: "That's a bug on our side."
 - bug not filed yet (filing failed, or it's a draft): "That's a bug on our side." / "The team has the details."
