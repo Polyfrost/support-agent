@@ -403,9 +403,6 @@ impl Anthropic {
 							Ok((status_of(&error.kind), None, error))
 						}
 						Err(Broken::Transport(error)) => Err(error),
-						Err(Broken::Unreadable(error)) => {
-							return Err(CallError::Transport(error));
-						}
 					}
 				}
 				Ok(response) => {
