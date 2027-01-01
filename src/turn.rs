@@ -14,6 +14,7 @@ use crate::{
 	agent::{self, Agent, CLASSIFY, DIGEST, MACRO},
 	anthropic::{CallError, Message, Model},
 	backend::{CallFailure, ToolError},
+	events::{self, ANSWER_WHISPER},
 	media,
 	mods::Source,
 	render::{self, Digest, KbArticle, RawSlice, TurnMessage, TurnView},
@@ -119,6 +120,12 @@ const FILE_NOW_NOTE: &str = "Stop looking things up. File or link the bug now if
                              enough and already checked for a duplicate, or leave a \
                              one-line note on what is missing.";
 
+const WHISPER_ONLY: &str = "Not done: staff have this ticket. This turn can only look \
+                            things up and answer the whisper with one add_note.";
+const WHISPER_OVER: &str = "Not done: the whisper is answered, so this turn is over.";
+const ANSWER_NOW_NOTE: &str = "Stop looking things up. Answer the whisper now with \
+                               add_note, and say what you couldn't check.";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Disposition {
 	Done,
@@ -163,16 +170,6 @@ enum TurnError {
 enum Slow {
 	NoTime,
 	TimedOut,
-}
-
-impl Slow {
-	fn note(&self, filing: bool) -> &'static str {
-		match self {
-			Self::NoTime if filing => FILE_NOW_NOTE,
-			Self::NoTime => NO_TIME_NOTE,
-			Self::TimedOut => SLOW_TOOL_NOTE,
-		}
-	}
 }
 
 #[derive(Debug, Deserialize)]
@@ -225,6 +222,8 @@ struct Turn<'a> {
 	wake: Option<String>,
 	/// Staff have the ticket, so the turn only files or links the bug.
 	filing: bool,
+	/// Staff have the ticket, so the turn only answers their whisper.
+	whisper: bool,
 	filed: bool,
 	/// GitHub or the backend was down when the bug was filed or linked.
 	filing_failed: bool,
@@ -1195,7 +1194,7 @@ impl Turn<'_> {
 			for result in done {
 				match result {
 					Ok(used) => tokens += used,
-					Err(TurnError::HandedOff) if self.filing => {}
+					Err(TurnError::HandedOff) if self.staff_only() => {}
 					Err(error) => {
 						failure.get_or_insert(error);
 					}
@@ -1316,9 +1315,32 @@ impl Turn<'_> {
 		self.filing && (self.filed || self.filing_failed)
 	}
 
-	/// These notes ask for a reply, which a filing turn can't send.
+	/// Nothing in the turn may reach the player.
+	const fn staff_only(&self) -> bool {
+		self.filing || self.whisper
+	}
+
+	/// The backend ends the turn with the answer.
+	const fn whisper_over(&self) -> bool {
+		self.whisper && self.noted
+	}
+
+	/// These notes ask for a reply, which a turn for staff can't send.
 	fn stop_note(&self, note: &'static str) -> &'static str {
-		if self.filing { FILE_NOW_NOTE } else { note }
+		if self.whisper {
+			ANSWER_NOW_NOTE
+		} else if self.filing {
+			FILE_NOW_NOTE
+		} else {
+			note
+		}
+	}
+
+	fn slow_note(&self, slow: &Slow) -> &'static str {
+		match slow {
+			Slow::NoTime => self.stop_note(NO_TIME_NOTE),
+			Slow::TimedOut => SLOW_TOOL_NOTE,
+		}
 	}
 
 	fn slow_tools(&self) -> bool {
@@ -1361,6 +1383,12 @@ impl Turn<'_> {
 		let input = block.get("input").cloned().unwrap_or_else(|| json!({}));
 		if self.filing && !tools::allowed_when_filing(&name) {
 			return Ok(tool_result(&id, FILING_ONLY, true));
+		}
+		if self.whisper && !tools::allowed_when_whispering(&name) {
+			return Ok(tool_result(&id, WHISPER_ONLY, true));
+		}
+		if self.whisper_over() {
+			return Ok(tool_result(&id, WHISPER_OVER, true));
 		}
 		if self.filing_over() && files_bug(block) {
 			return Ok(tool_result(&id, FILING_OVER, true));
@@ -1442,7 +1470,7 @@ impl Turn<'_> {
 			let result = match self.timed(work).await {
 				Ok(result) => result,
 				Err(slow) => {
-					return Ok(tool_result(&id, slow.note(self.filing), true));
+					return Ok(tool_result(&id, self.slow_note(&slow), true));
 				}
 			};
 			let source = match name.as_str() {
@@ -1486,7 +1514,7 @@ impl Turn<'_> {
 				Ok(called) => called,
 				Err(slow) => {
 					self.search_down |= name == "search_issues";
-					return Ok(tool_result(&id, slow.note(self.filing), true));
+					return Ok(tool_result(&id, self.slow_note(&slow), true));
 				}
 			}
 		} else {
@@ -1552,7 +1580,7 @@ impl Turn<'_> {
 		media: Vec<Value>,
 	) -> Result<Outcome, TurnError> {
 		let notes = render::text(ticket, "agent_notes");
-		let opus_on = self.opus() && !self.filing;
+		let opus_on = self.opus() && !self.staff_only();
 		let mut model = if opus_on && opus_issue_open(&notes) {
 			Model::Opus
 		} else {
@@ -1575,8 +1603,13 @@ impl Turn<'_> {
 			self.link_approval_timeout_secs,
 		);
 		let mut tools = self.agent.tools().await;
-		let examples = if self.filing {
-			tools = tools::for_filing(tools);
+		let examples = if self.staff_only() {
+			let allowed = if self.whisper {
+				tools::allowed_when_whispering
+			} else {
+				tools::allowed_when_filing
+			};
+			tools = tools::only(tools, allowed);
 			String::new()
 		} else {
 			self.agent.examples(
@@ -1663,7 +1696,7 @@ impl Turn<'_> {
 						)
 					}) && results.iter().all(|result| !is_set(result, "is_error"));
 			messages.push(json!({ "role": "user", "content": results }));
-			if self.handed || wrapped_up || self.filing_over() {
+			if self.handed || wrapped_up || self.filing_over() || self.whisper_over() {
 				break;
 			}
 		}
@@ -1686,6 +1719,11 @@ impl Turn<'_> {
 		.await;
 		let mut ticket = ticket?;
 		self.filing = render::flag(&ticket, "filing_only");
+		if self.whisper != render::flag(&ticket, "whisper_only") {
+			return Err(TurnError::Failed(
+				"the backend didn't start the kind of turn asked for".to_owned(),
+			));
+		}
 		let history = history?;
 		let incidents = incidents?;
 		if let Some(wake) = self.wake.clone()
@@ -1693,27 +1731,30 @@ impl Turn<'_> {
 		{
 			fields.insert("wake".to_owned(), Value::String(wake));
 		}
-		if let Some(outcome) = self.acknowledge(&ticket).await? {
+		if !self.whisper
+			&& let Some(outcome) = self.acknowledge(&ticket).await?
+		{
 			return Ok(outcome);
 		}
 		let persona = ticket.get("persona").and_then(Value::as_str);
 		let agent = self.agent;
 		let audit_only = self.audit_only();
-		let needs_articles = !audit_only && !self.filing;
+		let needs_articles = !audit_only && !self.staff_only();
 		let wanted = if audit_only {
 			Vec::new()
 		} else {
 			agent.media_seen.lock().map_or_else(
 				|_| Vec::new(),
 				|seen| {
-					// A filing turn needs the clip of the bug, even an old one.
-					media::wanted(&ticket, |id| !self.filing && seen.contains(id))
+					// A turn for staff needs the clip of the bug, even an old one.
+					media::wanted(&ticket, |id| !self.staff_only() && seen.contains(id))
 				},
 			)
 		};
 		let new_media = !wanted.is_empty() && agent.backend.has_tool(media::TOOL).await;
 		if !self.agent.loop_voice(self.prompt_version, persona)
 			&& !new_media
+			&& !self.whisper
 			&& let Some(outcome) = self.pick_macro(&ticket, history.as_ref()).await?
 		{
 			return Ok(outcome);
@@ -1770,6 +1811,11 @@ impl Turn<'_> {
 		{
 			return Err(TurnError::Failed(
 				"the filing turn didn't get what it needed to file the bug".to_owned(),
+			));
+		}
+		if self.whisper && !self.noted {
+			return Err(TurnError::Failed(
+				"the turn ended without an answer to the whisper".to_owned(),
 			));
 		}
 		// Only after a finished turn, so a failed or stale one shows the media again.
@@ -1927,9 +1973,55 @@ pub async fn run(
 	ticket_id: Uuid,
 	wake: Option<String>,
 ) -> Disposition {
+	let asked = wake
+		.as_deref()
+		.is_some_and(|wake| wake.split(", ").any(|reason| reason == ANSWER_WHISPER));
+	if !asked {
+		return Box::pin(take(agent, ticket_id, wake, false)).await;
+	}
+	let waiting = match events::waiting_for(&agent, ticket_id).await {
+		Ok(waiting) => waiting,
+		Err(error) => {
+			tracing::warn!(%error, "couldn't check whether a whisper still waits");
+			return Disposition::RetryAfter(Duration::from_secs(30));
+		}
+	};
+	let others = wake
+		.iter()
+		.flat_map(|wake| wake.split(", "))
+		.filter(|reason| *reason != ANSWER_WHISPER)
+		.collect::<Vec<_>>()
+		.join(", ");
+	let whispered = waiting.iter().any(|reason| reason == ANSWER_WHISPER);
+	// The player's turn goes first. The backend offers the whisper again after it.
+	if !others.is_empty() || waiting.iter().any(|reason| reason != ANSWER_WHISPER) {
+		let wake = Some(others).filter(|others| !others.is_empty());
+		let done = Box::pin(take(agent.clone(), ticket_id, wake, false)).await;
+		if done != Disposition::Drop || !whispered {
+			return done;
+		}
+	}
+	if whispered {
+		Box::pin(take(agent, ticket_id, None, true)).await
+	} else {
+		Disposition::Drop
+	}
+}
+
+async fn take(
+	agent: Arc<Agent>,
+	ticket_id: Uuid,
+	wake: Option<String>,
+	whisper: bool,
+) -> Disposition {
+	let arguments = if whisper {
+		json!({ "id": ticket_id, "whisper": true })
+	} else {
+		json!({ "id": ticket_id })
+	};
 	let started = match agent
 		.backend
-		.call("start_support_agent_turn", json!({ "id": ticket_id }))
+		.call("start_support_agent_turn", arguments)
 		.await
 	{
 		Ok(started) => started,
@@ -2008,6 +2100,7 @@ pub async fn run(
 		filing: wake
 			.as_deref()
 			.is_some_and(|wake| wake.split(", ").any(|reason| reason == FILE_BUG)),
+		whisper,
 		filed: false,
 		filing_failed: false,
 		search_down: false,
@@ -2047,7 +2140,7 @@ pub async fn run(
 	};
 	if let Some((model, body, started_at)) = turn.last_request.take()
 		&& agent.config.keepalive
-		&& !turn.filing
+		&& !turn.staff_only()
 		&& result.is_ok()
 	{
 		agent
@@ -2059,6 +2152,17 @@ pub async fn run(
 			tracing::info!(ticket = %ticket_id, outcome = outcome.as_str(), wrote = turn.wrote, "turn ended");
 			turn.end(outcome).await;
 			Disposition::Done
+		}
+		Err(error) if turn.whisper => {
+			tracing::warn!(ticket = %ticket_id, ?error, answered = turn.noted, "the whisper turn stopped early");
+			if turn.noted {
+				turn.end(Outcome::Noted).await;
+			} else {
+				turn.end_outside_breaker("The turn to answer the whisper didn't finish.")
+					.await;
+			}
+			// The backend offers the turn again itself.
+			Disposition::Drop
 		}
 		Err(error) if turn.filing => {
 			tracing::warn!(ticket = %ticket_id, ?error, filed = turn.filed, "the filing turn stopped early");
@@ -2421,12 +2525,16 @@ mod tests {
 		assert!(not_filed(&tool_result("a", "GitHub is down", true)));
 	}
 
+	const TICKET: Uuid = Uuid::from_u128(7);
+
 	struct Desk {
 		tools: HashSet<String>,
 		ticket: Value,
 		budget: u64,
 		refuse: Option<(&'static str, u16, &'static str)>,
+		waiting: &'static [&'static str],
 		called: Mutex<Vec<String>>,
+		started: Mutex<Vec<Value>>,
 		ended: Mutex<Vec<Value>>,
 	}
 
@@ -2448,12 +2556,20 @@ mod tests {
 				}));
 			}
 			Ok(match name {
-				"start_support_agent_turn" => json!({
-					"turn_id": Uuid::now_v7(),
-					"key_ref": "test",
-					"models": ["haiku", "sonnet", "opus"],
-					"budget": { "tokens": self.budget }
-				}),
+				"start_support_agent_turn" => {
+					self.started.lock().unwrap().push(arguments);
+					json!({
+						"turn_id": Uuid::now_v7(),
+						"key_ref": "test",
+						"models": ["haiku", "sonnet", "opus"],
+						"budget": { "tokens": self.budget }
+					})
+				}
+				"support_agent_work" => self
+					.waiting
+					.iter()
+					.map(|reason| json!({ "ticket_id": TICKET, "reason": reason }))
+					.collect(),
 				"get_support_agent_ticket" => self.ticket.clone(),
 				"support_agent_file_issue" => json!({ "state": "open", "number": 4 }),
 				MACROS => {
@@ -2513,6 +2629,7 @@ mod tests {
 	struct Ran {
 		disposition: Disposition,
 		called: Vec<String>,
+		started: Vec<Value>,
 		ended: Vec<Value>,
 		bodies: Vec<Value>,
 	}
@@ -2533,6 +2650,20 @@ mod tests {
 		budget: u64,
 		refuse: Option<(&'static str, u16, &'static str)>,
 	) -> Ran {
+		let wake = ticket["filing_only"]
+			.as_bool()
+			.map(|_| "file_bug".to_owned());
+		woken_turn(ticket, names, budget, refuse, wake, &[]).await
+	}
+
+	async fn woken_turn(
+		ticket: Value,
+		names: &'static [&'static str],
+		budget: u64,
+		refuse: Option<(&'static str, u16, &'static str)>,
+		wake: Option<String>,
+		waiting: &'static [&'static str],
+	) -> Ran {
 		let desk = Arc::new(Desk {
 			tools: BACKEND_TOOLS
 				.iter()
@@ -2541,7 +2672,9 @@ mod tests {
 			ticket,
 			budget,
 			refuse,
+			waiting,
 			called: Mutex::default(),
+			started: Mutex::default(),
 			ended: Mutex::default(),
 		});
 		let model = Arc::new(Steps {
@@ -2558,13 +2691,11 @@ mod tests {
 			Uuid::now_v7(),
 		);
 		agent.media_seen.lock().unwrap().insert("clip".to_owned());
-		let wake = desk.ticket["filing_only"]
-			.as_bool()
-			.map(|_| "file_bug".to_owned());
-		let disposition = run(Arc::new(agent), Uuid::now_v7(), wake).await;
+		let disposition = run(Arc::new(agent), TICKET, wake).await;
 		Ran {
 			disposition,
 			called: desk.called.lock().unwrap().clone(),
+			started: desk.started.lock().unwrap().clone(),
 			ended: desk.ended.lock().unwrap().clone(),
 			bodies: model.bodies.lock().unwrap().clone(),
 		}
@@ -2756,6 +2887,104 @@ mod tests {
 		assert!(!ran.called("support_agent_handoff"));
 		assert!(ran.called("support_agent_file_issue"));
 		assert_eq!(ran.ended[0]["outcome"], "noted");
+	}
+
+	fn whispered_ticket() -> Value {
+		json!({
+			"mode": "send",
+			"owner": "staff",
+			"category": "bug",
+			"whisper_only": true,
+			"whispers_to_answer": [9],
+			"whispers": [{ "id": 9, "author_name": "Mina", "content": "is this ours?" }],
+			"messages": [{
+				"author_kind": "contact",
+				"content": "human",
+				"triage": "classify"
+			}]
+		})
+	}
+
+	async fn answer(
+		names: &'static [&'static str],
+		refuse: Option<(&'static str, u16, &'static str)>,
+		wake: &str,
+		waiting: &'static [&'static str],
+	) -> Ran {
+		let wake = Some(wake.to_owned());
+		woken_turn(whispered_ticket(), names, 100_000, refuse, wake, waiting).await
+	}
+
+	#[tokio::test]
+	async fn a_whisper_turn_only_looks_things_up_and_posts_one_note() {
+		let ran = answer(
+			&[
+				"reply+request_files+update_ticket+escalate+hand_off",
+				"file_issue+link_issue+write_findings+join_incident",
+				"search_issues+add_note+add_note",
+				"add_note",
+			],
+			None,
+			"answer_whisper",
+			&["answer_whisper"],
+		)
+		.await;
+		assert_eq!(ran.started[0]["whisper"], true);
+		for tool in [
+			"support_agent_reply",
+			"support_agent_requests",
+			"update_support_agent_ticket",
+			"support_agent_escalate",
+			"support_agent_handoff",
+			"support_agent_file_issue",
+			"support_agent_link_issue",
+			"support_agent_write_findings",
+			"support_agent_join_incident",
+		] {
+			assert!(!ran.called(tool), "{tool}");
+		}
+		assert!(ran.called("support_agent_search_issues"));
+		assert_eq!(ran.count("support_agent_note"), 1);
+		assert_eq!(ran.bodies.len(), 3);
+		assert_eq!(ran.ended[0]["outcome"], "noted");
+		assert_eq!(ran.disposition, Disposition::Done);
+	}
+
+	#[tokio::test]
+	async fn a_whisper_turn_without_an_answer_is_left_for_the_backend_to_retry() {
+		for (names, refuse) in [
+			(&["search_issues"][..], None),
+			(&["refuse"], None),
+			(&["add_note"], Some(("support_agent_note", 409, "paused"))),
+		] {
+			let ran = answer(names, refuse, "answer_whisper", &["answer_whisper"]).await;
+			assert_eq!(ran.disposition, Disposition::Drop, "{names:?}");
+			assert_eq!(ran.ended[0]["outcome"], "error", "{names:?}");
+			assert_eq!(ran.ended[0]["skip_breaker"], true, "{names:?}");
+			assert!(!ran.called("support_agent_handoff"), "{names:?}");
+		}
+	}
+
+	#[tokio::test]
+	async fn a_whisper_waits_for_the_players_turn_and_never_runs_twice() {
+		let mut ticket = whispered_ticket();
+		ticket.as_object_mut().unwrap().remove("whisper_only");
+		let wake = Some("answer_whisper".to_owned());
+		let both = &["message", "answer_whisper"];
+		let ran = woken_turn(ticket, &["reply"], 100_000, None, wake, both).await;
+		assert_eq!(ran.started.len(), 1);
+		assert!(ran.started[0].get("whisper").is_none());
+		let refused = Some(("start_support_agent_turn", 409, "not_agent_owned"));
+		let ran = answer(
+			&[],
+			refused,
+			"answer_whisper",
+			&["file_bug", "answer_whisper"],
+		)
+		.await;
+		assert_eq!(ran.count("start_support_agent_turn"), 2);
+		let ran = answer(&["add_note"], None, "answer_whisper", &[]).await;
+		assert_eq!(ran.count("start_support_agent_turn"), 0);
 	}
 
 	#[tokio::test]

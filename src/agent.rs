@@ -39,6 +39,7 @@ pub const CLASSIFY: &str = include_str!("prompts/classify.txt");
 pub const DIGEST: &str = include_str!("prompts/digest.txt");
 pub const MACRO: &str = include_str!("prompts/macro.txt");
 pub const FILING: &str = include_str!("prompts/filing.txt");
+pub const WHISPER: &str = include_str!("prompts/whisper.txt");
 pub const ASKED: &str = include_str!("prompts/asked.txt");
 pub const CHECK_IN: &str = include_str!("prompts/check-in.txt");
 const DEFAULT_PERSONA: &str = "Frost";
