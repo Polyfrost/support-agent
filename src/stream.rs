@@ -22,6 +22,8 @@ pub type OnStep<'a> = &'a mut (dyn FnMut(Step<'_>) + Send);
 pub enum Broken {
 	Api(ErrorDetail),
 	Transport(String),
+	/// A whole response that doesn't parse. Asking again would pay for it twice.
+	Unreadable(String),
 }
 
 fn kind(block: &Value) -> &str {
@@ -210,7 +212,7 @@ impl Assembler {
 		self.message
 			.insert("content".to_owned(), Value::Array(self.content));
 		Message::deserialize(Value::Object(self.message))
-			.map_err(|error| Broken::Transport(error.to_string()))
+			.map_err(|error| Broken::Unreadable(error.to_string()))
 	}
 }
 
@@ -275,6 +277,16 @@ mod tests {
 			"model": "claude-sonnet-5-6", "content": [], "stop_reason": null,
 			"usage": { "input_tokens": 5, "cache_read_input_tokens": 70, "output_tokens": 1 }
 		} })
+	}
+
+	#[test]
+	fn only_a_whole_response_counts_as_unreadable() {
+		let mut start = opening();
+		start["message"]["model"] = json!(5);
+		let (cut, _) = assemble(vec![start.clone()]);
+		assert!(matches!(cut, Err(Broken::Transport(_))));
+		let (whole, _) = assemble(vec![start, json!({ "type": "message_stop" })]);
+		assert!(matches!(whole, Err(Broken::Unreadable(_))));
 	}
 
 	#[test]
