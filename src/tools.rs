@@ -648,7 +648,17 @@ pub fn definitions() -> Value {
 			"report_incident_candidate",
 			"Tell staff this ticket looks like part of a new incident. You can't create \
 			 incidents yourself.",
-			object(&json!({"summary": {"type": "string"}}), &["summary"])
+			object(
+				&json!({
+					"summary": {"type": "string"},
+					"keywords": {
+						"type": "array",
+						"items": {"type": "string"},
+						"description": "1 to 5 words or short phrases from the problem, as players write them, such as the error text or the feature that broke. Once staff open the incident, a new ticket in the same category that contains any one of them joins it, so leave out words that fit other problems, such as crash or launcher."
+					}
+				}),
+				&["summary", "keywords"]
+			)
 		),
 		tool(
 			"record_kb_gap",
@@ -935,7 +945,11 @@ pub fn route(name: &str, input: &Value, ticket_id: Uuid, turn_id: Uuid) -> Optio
 		"report_incident_candidate" => Route {
 			tool: "support_agent_incident_candidate",
 			arguments: json!({
-				"body": { "ticket_ids": [ticket_id], "summary": input.get("summary")? }
+				"body": {
+					"ticket_ids": [ticket_id],
+					"summary": input.get("summary")?,
+					"keywords": input.get("keywords").filter(|words| words.is_array()).unwrap_or(&json!([]))
+				}
 			}),
 			kind: Kind::Write,
 		},
