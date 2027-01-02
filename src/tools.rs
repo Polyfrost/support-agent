@@ -388,11 +388,12 @@ pub fn definitions() -> Value {
 			"Search Modrinth for mods, shaders and packs by name or by what they do. \
 			 Returns each one's slug, title, author, downloads, type, loaders and \
 			 description. Use it when the player names a mod you don't know, or asks \
-			 for something a mod could do. Different mods often share a name, so give \
-			 the player's Minecraft version when you know it.",
+			 for something a mod could do. Every word has to match, so use one or two \
+			 key words and leave out \"mod\" and \"the\". Different mods often share a \
+			 name, so give the player's Minecraft version when you know it.",
 			object(
 				&json!({
-					"q": {"type": "string", "maxLength": 80, "description": "The mod's name, or a few words for what it does. Nothing about the player."},
+					"q": {"type": "string", "maxLength": 80, "description": "The mod's name, or one or two key words for what it does, such as bedwars tab. Nothing about the player."},
 					"mc_version": {"type": "string", "description": "The player's Minecraft version, such as 1.21.4."},
 					"loader": {"type": "string", "description": "fabric, quilt, forge, neoforge or ornithe."}
 				}),

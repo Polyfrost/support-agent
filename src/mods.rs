@@ -155,7 +155,9 @@ fn search_results(found: &Value) -> String {
 		})
 		.collect();
 	if rows.is_empty() {
-		return "Nothing on Modrinth matches. It may be on CurseForge or GitHub only."
+		return "Nothing on Modrinth has every one of those words for that version and \
+		        loader. Search again with just the name or one key word, and without \
+		        mc_version and loader. A mod can also be on CurseForge or GitHub only."
 			.to_owned();
 	}
 	format!(
