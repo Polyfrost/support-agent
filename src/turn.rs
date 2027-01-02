@@ -1453,18 +1453,18 @@ impl Turn<'_> {
 					"read_spark" => spark::read(&agent.http, text("url")).await,
 					"search_sentry" => agent.sentry.search(text("query")).await,
 					"read_sentry_issue" => agent.sentry.read(text("issue_id")).await,
-					"inspect_mod" => agent.mods.inspect(&jar()).await,
-					"read_mod_file" => {
-						agent
-							.mods
-							.read(
-								&jar(),
 					"search_mods" => {
 						agent
 							.mods
 							.search(text("q"), text("mc_version"), text("loader"))
 							.await
 					}
+					"inspect_mod" => agent.mods.inspect(&jar()).await,
+					"read_mod_file" => {
+						agent
+							.mods
+							.read(
+								&jar(),
 								text("path"),
 								input.get("from").and_then(Value::as_u64),
 							)
@@ -2760,6 +2760,7 @@ mod tests {
 				"search_code",
 				"search_findings",
 				"search_issues",
+				"search_mods",
 				"search_sentry",
 				"write_findings",
 			]
@@ -2854,7 +2855,6 @@ mod tests {
 
 	#[tokio::test]
 	async fn a_filing_turn_looks_at_a_clip_shown_before() {
-				"search_mods",
 		let mut ticket = staff_ticket();
 		ticket["attachments"] = json!([{ "id": "clip", "content_type": "video/mp4", "file_name": "bug.mp4" }]);
 		ticket["messages"][0]["attachment_ids"] = json!(["clip"]);
