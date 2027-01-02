@@ -1459,6 +1459,12 @@ impl Turn<'_> {
 							.mods
 							.read(
 								&jar(),
+					"search_mods" => {
+						agent
+							.mods
+							.search(text("q"), text("mc_version"), text("loader"))
+							.await
+					}
 								text("path"),
 								input.get("from").and_then(Value::as_u64),
 							)
@@ -2848,6 +2854,7 @@ mod tests {
 
 	#[tokio::test]
 	async fn a_filing_turn_looks_at_a_clip_shown_before() {
+				"search_mods",
 		let mut ticket = staff_ticket();
 		ticket["attachments"] = json!([{ "id": "clip", "content_type": "video/mp4", "file_name": "bug.mp4" }]);
 		ticket["messages"][0]["attachment_ids"] = json!(["clip"]);
