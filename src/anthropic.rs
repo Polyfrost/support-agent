@@ -402,6 +402,9 @@ impl Anthropic {
 							Ok((status_of(&error.kind), None, error))
 						}
 						Err(Broken::Transport(error)) => Err(error),
+						Err(Broken::Unreadable(error)) => {
+							return Err(CallError::Transport(error));
+						}
 					}
 				}
 				Ok(response) => {
@@ -471,7 +474,7 @@ mod tests {
 	use serde_json::json;
 	use tokio::time::Instant;
 
-	use super::{Anthropic, ErrorDetail, Secret, is_balance};
+	use super::{Anthropic, CallError, ErrorDetail, Secret, is_balance};
 	use crate::stream::Step;
 
 	#[tokio::test]
@@ -527,6 +530,49 @@ mod tests {
 			.unwrap();
 		assert_eq!(message.content.len(), 1);
 		assert_eq!(server.join().unwrap(), "Look");
+	}
+
+	#[tokio::test]
+	async fn only_a_cut_off_stream_is_asked_again() {
+		let _ = rustls::crypto::ring::default_provider().install_default();
+		let start = json!({ "type": "message_start", "message": { "model": 5 } });
+		let stop = json!({ "type": "message_stop" });
+		let cut = format!("data: {start}\n\n");
+		let whole = format!("{cut}data: {stop}\n\n");
+		for (first, asked) in [(&whole, 1), (&cut, 2)] {
+			let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+			let base = format!("http://{}", listener.local_addr().unwrap());
+			let answers = [first.clone(), whole.clone()];
+			let (seen, requests) = mpsc::channel();
+			std::thread::spawn(move || {
+				for answer in answers {
+					let (mut socket, _) = listener.accept().unwrap();
+					let mut request = Vec::new();
+					let mut chunk = [0; 1024];
+					while !String::from_utf8_lossy(&request).contains("\"stream\":true") {
+						let read = socket.read(&mut chunk).unwrap();
+						assert!(read > 0);
+						request.extend_from_slice(&chunk[..read]);
+					}
+					seen.send(()).unwrap();
+					let head = "HTTP/1.1 200 OK\r\nconnection: close\r\n\r\n";
+					socket
+						.write_all(format!("{head}{answer}").as_bytes())
+						.unwrap();
+				}
+			});
+			let keys = HashMap::from([("test".to_owned(), Secret::new(String::new()))]);
+			let result = Anthropic::new(Client::new(), base, keys)
+				.stream(
+					"test",
+					&json!({}),
+					Instant::now() + Duration::from_secs(20),
+					&mut |_| {},
+				)
+				.await;
+			assert!(matches!(result, Err(CallError::Transport(_))));
+			assert_eq!(requests.try_iter().count(), asked);
+		}
 	}
 
 	#[test]
