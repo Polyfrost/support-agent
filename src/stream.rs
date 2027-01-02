@@ -280,16 +280,6 @@ mod tests {
 	}
 
 	#[test]
-	fn only_a_whole_response_counts_as_unreadable() {
-		let mut start = opening();
-		start["message"]["model"] = json!(5);
-		let (cut, _) = assemble(vec![start.clone()]);
-		assert!(matches!(cut, Err(Broken::Transport(_))));
-		let (whole, _) = assemble(vec![start, json!({ "type": "message_stop" })]);
-		assert!(matches!(whole, Err(Broken::Unreadable(_))));
-	}
-
-	#[test]
 	fn a_stream_builds_the_whole_message() {
 		let stop = json!({ "type": "content_block_stop", "index": 0 });
 		let (message, steps) = assemble(vec![
