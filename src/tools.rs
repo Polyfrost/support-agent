@@ -265,7 +265,9 @@ pub fn definitions() -> Value {
 			"Search the support macros (saved replies). Returns ids, names and template \
 			 text with {{player}}-style blanks. Use read_macro for the text filled in \
 			 for this ticket, and send the macro's id as macro_id with reply when you \
-			 use it.",
+			 use it. images is how many pictures staff send with it. Your reply goes \
+			 without them, so never point at a picture: say what to do in words, and \
+			 don't use the macro if its text makes no sense without them.",
 			object(
 				&json!({
 					"q": {"type": "string", "description": "Words from the macro's name or text."},
@@ -276,7 +278,8 @@ pub fn definitions() -> Value {
 		),
 		tool(
 			"read_macro",
-			"Read one macro filled in for this ticket, ready to send.",
+			"Read one macro filled in for this ticket. Ready to send, unless images is \
+			 above 0: those pictures don't go with your reply.",
 			object(
 				&json!({"macro_id": {"type": "string", "description": "The macro's id from list_macros."}}),
 				&["macro_id"]
