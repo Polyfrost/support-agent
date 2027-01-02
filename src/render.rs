@@ -319,26 +319,44 @@ fn release_watches(ticket: &Value) -> String {
 		.join("\n")
 }
 
+/// The player's messages in `latest` that `seen` doesn't have yet.
+pub fn messages_since(seen: &Value, latest: &Value) -> String {
+	let known: Vec<String> = items(seen, "messages")
+		.iter()
+		.map(|message| text(message, "id"))
+		.collect();
+	items(latest, "messages")
+		.iter()
+		.filter(|message| {
+			text(message, "author_kind") == "contact"
+				&& !known.contains(&text(message, "id"))
+		})
+		.map(message_line)
+		.collect()
+}
+
 fn messages(ticket: &Value) -> impl Iterator<Item = String> {
-	items(ticket, "messages").iter().map(|message| {
-		let files = items(message, "attachment_ids")
-			.iter()
-			.filter_map(Value::as_str)
-			.collect::<Vec<_>>()
-			.join(",");
-		let files = if files.is_empty() {
-			String::new()
-		} else {
-			format!(" files=\"{files}\"")
-		};
-		format!(
-			"<message id=\"{}\" from=\"{}\" at=\"{}\"{files}>{}</message>\n",
-			text(message, "id"),
-			author(&text(message, "author_kind")),
-			text(message, "created_at"),
-			slot("ticket", &text(message, "content"))
-		)
-	})
+	items(ticket, "messages").iter().map(message_line)
+}
+
+fn message_line(message: &Value) -> String {
+	let files = items(message, "attachment_ids")
+		.iter()
+		.filter_map(Value::as_str)
+		.collect::<Vec<_>>()
+		.join(",");
+	let files = if files.is_empty() {
+		String::new()
+	} else {
+		format!(" files=\"{files}\"")
+	};
+	format!(
+		"<message id=\"{}\" from=\"{}\" at=\"{}\"{files}>{}</message>\n",
+		text(message, "id"),
+		author(&text(message, "author_kind")),
+		text(message, "created_at"),
+		slot("ticket", &text(message, "content"))
+	)
 }
 
 fn whispers(ticket: &Value, out: &mut String) {
