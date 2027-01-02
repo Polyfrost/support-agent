@@ -654,7 +654,9 @@ pub fn definitions() -> Value {
 					"keywords": {
 						"type": "array",
 						"items": {"type": "string"},
-						"description": "1 to 5 words or short phrases from the problem, as players write them, such as the error text or the feature that broke. Once staff open the incident, a new ticket in the same category that contains any one of them joins it, so leave out words that fit other problems, such as crash or launcher."
+						"minItems": 1,
+						"maxItems": 5,
+						"description": "1 to 5 whole words or short exact phrases from the problem, as players would write them in their first message, such as the error text or the feature that broke. Once staff open the incident, a new ticket in the same category that contains any one of them joins it, so leave out words that fit other problems, such as crash or launcher."
 					}
 				}),
 				&["summary", "keywords"]
@@ -948,7 +950,7 @@ pub fn route(name: &str, input: &Value, ticket_id: Uuid, turn_id: Uuid) -> Optio
 				"body": {
 					"ticket_ids": [ticket_id],
 					"summary": input.get("summary")?,
-					"keywords": input.get("keywords").filter(|words| words.is_array()).unwrap_or(&json!([]))
+					"keywords": input.get("keywords").filter(|words| words.as_array().is_some_and(|words| (1..=5).contains(&words.len())))?
 				}
 			}),
 			kind: Kind::Write,
@@ -970,7 +972,7 @@ pub fn route(name: &str, input: &Value, ticket_id: Uuid, turn_id: Uuid) -> Optio
 
 #[cfg(test)]
 mod tests {
-	use serde_json::json;
+	use serde_json::{Value, json};
 	use uuid::Uuid;
 
 	use super::{label, route};
@@ -989,6 +991,23 @@ mod tests {
 			route.map(|route| route.arguments["body"]["links"].clone()),
 			Some(links)
 		);
+	}
+
+	#[test]
+	fn an_incident_candidate_needs_keywords() {
+		let keywords = |keywords: Value| {
+			let input = json!({ "summary": "Cosmetics are gone", "keywords": keywords });
+			route(
+				"report_incident_candidate",
+				&input,
+				Uuid::nil(),
+				Uuid::nil(),
+			)
+			.map(|route| route.arguments["body"]["keywords"].clone())
+		};
+		assert_eq!(keywords(json!(["cosmetics"])), Some(json!(["cosmetics"])));
+		assert_eq!(keywords(json!([])), None);
+		assert_eq!(keywords(json!(["a", "b", "c", "d", "e", "f"])), None);
 	}
 
 	#[test]
