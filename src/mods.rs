@@ -25,6 +25,7 @@ use zip::ZipArchive;
 use crate::repos::{LINE_CHARS, age, clip, normalize};
 
 pub const USER_AGENT: &str = "Polyfrost-support-agent";
+const MAX_SEARCH: usize = 80;
 const MODRINTH: &str = "https://api.modrinth.com/v2";
 const MAX_JAR: usize = 60 * 1024 * 1024;
 const DOWNLOAD_LIMIT: Duration = Duration::from_secs(120);
@@ -113,6 +114,54 @@ fn valid_project(project: &str) -> bool {
 		&& project
 			.chars()
 			.all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+}
+
+fn facets(mc_version: &str, loader: &str) -> String {
+	let mut facets = Vec::new();
+	if !mc_version.trim().is_empty() {
+		facets.push([format!("versions:{}", mc_version.trim())]);
+	}
+	if !loader.trim().is_empty() {
+		facets.push([format!("categories:{}", loader.trim().to_lowercase())]);
+	}
+	serde_json::json!(facets).to_string()
+}
+
+fn search_results(found: &Value) -> String {
+	let hits = found.get("hits").and_then(Value::as_array);
+	let rows: Vec<String> = hits
+		.into_iter()
+		.flatten()
+		.map(|hit| {
+			let text =
+				|key: &str| hit.get(key).and_then(Value::as_str).unwrap_or_default();
+			let categories = hit
+				.get("categories")
+				.and_then(Value::as_array)
+				.into_iter()
+				.flatten()
+				.filter_map(Value::as_str)
+				.collect::<Vec<_>>()
+				.join(", ");
+			format!(
+				"{} | {} by {} | {} | {} downloads | {categories} | {}",
+				text("slug"),
+				text("title"),
+				text("author"),
+				text("project_type"),
+				hit.get("downloads").and_then(Value::as_u64).unwrap_or(0),
+				text("description")
+			)
+		})
+		.collect();
+	if rows.is_empty() {
+		return "Nothing on Modrinth matches. It may be on CurseForge or GitHub only."
+			.to_owned();
+	}
+	format!(
+		"slug | title and author | type | downloads | categories | description\n{}",
+		rows.join("\n")
+	)
 }
 
 fn cache_name(url: &str) -> String {
@@ -772,6 +821,41 @@ impl Mods {
 		Ok((text(file, "url"), label))
 	}
 
+	pub async fn search(
+		&self,
+		words: &str,
+		mc_version: &str,
+		loader: &str,
+	) -> Result<String, String> {
+		let words = words.trim();
+		if words.is_empty() || words.chars().count() > MAX_SEARCH {
+			return Err(format!("q must be 1 to {MAX_SEARCH} characters"));
+		}
+		let response = self
+			.http
+			.get(format!("{MODRINTH}/search"))
+			.query(&[
+				("query", words),
+				("limit", "8"),
+				("facets", &facets(mc_version, loader)),
+			])
+			.header(header::USER_AGENT, USER_AGENT)
+			.timeout(API_LIMIT)
+			.send()
+			.await
+			.map_err(|error| {
+				format!("couldn't reach Modrinth: {}", error.without_url())
+			})?;
+		if !response.status().is_success() {
+			return Err(format!("Modrinth answered {}", response.status()));
+		}
+		let found: Value = response
+			.json()
+			.await
+			.map_err(|_| "Modrinth sent something unexpected".to_owned())?;
+		Ok(search_results(&found))
+	}
+
 	async fn listed_repo(&self, project: &str) -> Option<Repo> {
 		let project = project
 			.strip_prefix("https://cdn.modrinth.com/data/")
@@ -1015,8 +1099,28 @@ mod tests {
 	use uuid::Uuid;
 
 	use super::{
-		OWNED, Repo, allowed_url, cache_file, cache_name, class_path, repo_in, signatures,
+		OWNED, Repo, allowed_url, cache_file, cache_name, class_path, facets, repo_in,
+		search_results, signatures,
 	};
+
+	#[test]
+	fn a_search_narrows_to_the_players_game_and_names_each_mod() {
+		assert_eq!(facets("", " "), "[]");
+		assert_eq!(
+			facets("1.8.9", "Forge"),
+			r#"[["versions:1.8.9"],["categories:forge"]]"#
+		);
+		let found = serde_json::json!({ "hits": [{
+			"slug": "statsify", "title": "Mellow", "author": "Roxiun",
+			"project_type": "mod", "downloads": 10340,
+			"categories": ["forge"], "description": "BedWars stats in tab"
+		}] });
+		assert!(search_results(&found).ends_with(
+			"statsify | Mellow by Roxiun | mod | 10340 downloads | forge | BedWars \
+			 stats in tab"
+		));
+		assert!(search_results(&serde_json::json!({})).starts_with("Nothing"));
+	}
 
 	#[test]
 	fn only_cache_files_are_evicted() {

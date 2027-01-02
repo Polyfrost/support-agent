@@ -16,6 +16,7 @@ pub const LOCAL_TOOLS: &[&str] = &[
 	"read_spark",
 	"search_sentry",
 	"read_sentry_issue",
+	"search_mods",
 	"inspect_mod",
 	"read_mod_file",
 	"decompile_class",
@@ -383,6 +384,22 @@ pub fn definitions() -> Value {
 			)
 		),
 		tool(
+			"search_mods",
+			"Search Modrinth for mods, shaders and packs by name or by what they do. \
+			 Returns each one's slug, title, author, downloads, type, loaders and \
+			 description. Use it when the player names a mod you don't know, or asks \
+			 for something a mod could do. Different mods often share a name, so give \
+			 the player's Minecraft version when you know it.",
+			object(
+				&json!({
+					"q": {"type": "string", "maxLength": 80, "description": "The mod's name, or a few words for what it does. Nothing about the player."},
+					"mc_version": {"type": "string", "description": "The player's Minecraft version, such as 1.21.4."},
+					"loader": {"type": "string", "description": "fabric, quilt, forge, neoforge or ornithe."}
+				}),
+				&["q"]
+			)
+		),
+		tool(
 			"inspect_mod",
 			"Download a third-party mod's jar and list what's inside: its metadata \
 			 file, entrypoints, mixin configs with their mixin classes, bundled jars \
@@ -725,6 +742,7 @@ pub fn label(name: &str, input: &Value) -> String {
 		"read_spark" => "Reading a spark profile".to_owned(),
 		"search_sentry" => format!("Searching Sentry: {}", field("query")),
 		"read_sentry_issue" => format!("Reading Sentry issue {}", field("issue_id")),
+		"search_mods" => format!("Searching Modrinth: {}", field("q")),
 		"inspect_mod" => format!("Inspecting the mod jar: {}", field("mod")),
 		"read_mod_file" => {
 			format!(
