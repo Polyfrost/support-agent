@@ -39,6 +39,9 @@ const AUDIT_HOLD: &str = "This is the daily check, so nothing goes to the player
 const SLOW_TOOL_NOTE: &str = "That took too long and was stopped. Try something else, \
                               or carry on with what you have.";
 const MAX_STEPS: usize = 40;
+const RECHECK_LIMIT: Duration = Duration::from_secs(5);
+/// Left for the model to answer what the player just wrote.
+const RECHECK_RESERVE: Duration = Duration::from_secs(120);
 const PLAYER_WROTE: &str = "Not done, and neither were the other calls in this \
                             response: the player wrote again while you were working. \
                             Read it below, then answer everything in one reply. What \
@@ -311,6 +314,15 @@ fn send_order(call: &Value) -> u8 {
 		Some("update_ticket") if moves_ticket(call) => 0,
 		Some("request_files") => 1,
 		_ => 2,
+	}
+}
+
+/// Replies, or ends the ticket without one.
+fn answers_player(call: &Value) -> bool {
+	match render::text(call, "name").as_str() {
+		"reply" => true,
+		"update_ticket" => call["input"]["status"] == "resolved",
+		_ => false,
 	}
 }
 
@@ -1577,7 +1589,7 @@ impl Turn<'_> {
 	}
 
 	/// What the player wrote after the turn read the ticket, checked right
-	/// before the reply goes out.
+	/// before the reply goes out or the ticket is resolved.
 	async fn written_meanwhile(
 		&mut self,
 		ticket: &Value,
@@ -1587,23 +1599,24 @@ impl Turn<'_> {
 			|| self.staff_only()
 			|| self.delivery.is_some()
 			|| self.used_tokens >= self.budget_tokens
-			|| !calls.iter().any(|call| call["name"] == "reply")
+			|| self.deadline.saturating_duration_since(Instant::now()) < RECHECK_RESERVE
+			|| !calls.iter().any(answers_player)
 		{
 			return Ok(None);
 		}
 		self.rechecked = true;
 		let arguments = json!({ "id": self.ticket_id });
-		let latest = match self
+		let call = self
 			.agent
 			.backend
-			.call("get_support_agent_ticket", arguments)
-			.await
-		{
-			Ok(latest) => latest,
-			Err(CallFailure::Tool(error)) if ends_turn(&error) => {
+			.call("get_support_agent_ticket", arguments);
+		let latest = match timeout(RECHECK_LIMIT, call).await {
+			Ok(Ok(latest)) => latest,
+			Err(_) => return Ok(None),
+			Ok(Err(CallFailure::Tool(error))) if ends_turn(&error) => {
 				return Err(TurnError::Stale);
 			}
-			Err(error) => {
+			Ok(Err(error)) => {
 				tracing::info!(ticket = %self.ticket_id, %error, "couldn't check for new messages before the reply");
 				return Ok(None);
 			}
@@ -1663,7 +1676,7 @@ impl Turn<'_> {
 		let content = turn_content(render::turn_message(&view), &examples, media);
 		let mut messages = vec![json!({ "role": "user", "content": content })];
 		let mut over_budget_calls = 0;
-		for _ in 0..MAX_STEPS {
+		for step in 1..=MAX_STEPS {
 			if self.used_tokens >= self.budget_tokens {
 				if over_budget_calls >= OVER_BUDGET_CALLS {
 					tracing::info!(ticket = %self.ticket_id, "the turn's token budget is used up");
@@ -1700,7 +1713,9 @@ impl Turn<'_> {
 				let uncategorised = !is_set(ticket, "category");
 				calls.sort_by_key(|call| draft_order(call, uncategorised));
 			}
-			if let Some(written) = self.written_meanwhile(ticket, &calls).await? {
+			if step < MAX_STEPS
+				&& let Some(written) = self.written_meanwhile(ticket, &calls).await?
+			{
 				let mut results: Vec<Value> = calls
 					.iter()
 					.map(|call| {
@@ -2637,6 +2652,7 @@ mod tests {
 							.as_array_mut()
 							.unwrap()
 							.push(late.clone());
+						ticket["attachments"] = late["attachments"].clone();
 					}
 					ticket
 				}
@@ -2684,8 +2700,9 @@ mod tests {
 					message.stop_reason = Some("tool_use".to_owned());
 					message.content = name
 						.split('+')
-						.map(|name| {
-							json!({ "type": "tool_use", "id": "x", "name": name, "input": { "q": "x", "key": "x", "content": "x" } })
+						.map(|name| match name {
+							"resolve" => json!({ "type": "tool_use", "id": "x", "name": "update_ticket", "input": { "status": "resolved" } }),
+							_ => json!({ "type": "tool_use", "id": "x", "name": name, "input": { "q": "x", "key": "x", "content": "x" } }),
 						})
 						.collect();
 				}
@@ -2804,6 +2821,15 @@ mod tests {
 		assert!(!ran.called("update_support_agent_ticket"));
 		let told = ran.bodies[1]["messages"].to_string();
 		assert!(told.contains("its not fixed"));
+		let late = json!({
+			"id": 2, "author_kind": "contact", "content": "", "attachment_ids": ["f9"],
+			"attachments": [{ "id": "f9", "kind": "log", "file_name": "latest.log" }]
+		});
+		let steps = &["resolve", "reply"];
+		let ran =
+			woken_turn(ticket.clone(), steps, 100_000, None, None, &[], Some(late)).await;
+		assert!(!ran.called("update_support_agent_ticket"));
+		assert!(ran.bodies[1]["messages"].to_string().contains("latest.log"));
 		let quiet = woken_turn(ticket, &["reply"], 100_000, None, None, &[], None).await;
 		assert_eq!(quiet.bodies[0]["messages"].as_array().unwrap().len(), 1);
 		assert_eq!(quiet.count("support_agent_reply"), 1);

@@ -325,14 +325,28 @@ pub fn messages_since(seen: &Value, latest: &Value) -> String {
 		.iter()
 		.map(|message| text(message, "id"))
 		.collect();
-	items(latest, "messages")
+	let new: Vec<&Value> = items(latest, "messages")
 		.iter()
 		.filter(|message| {
 			text(message, "author_kind") == "contact"
 				&& !known.contains(&text(message, "id"))
 		})
-		.map(message_line)
-		.collect()
+		.collect();
+	let mut out: String = new.iter().copied().map(message_line).collect();
+	let sent: Vec<&Value> = new
+		.iter()
+		.flat_map(|message| items(message, "attachment_ids"))
+		.collect();
+	let files: String = items(latest, "attachments")
+		.iter()
+		.filter(|file| file.get("id").is_some_and(|id| sent.contains(&id)))
+		.map(file_line)
+		.collect();
+	if !files.is_empty() {
+		out.push_str(&files);
+		out.push_str("These files were just sent. You get what's in them next turn, so don't ask for them again.\n");
+	}
+	out
 }
 
 fn messages(ticket: &Value) -> impl Iterator<Item = String> {
@@ -395,20 +409,21 @@ fn whispers(ticket: &Value, out: &mut String) {
 }
 
 fn attachments(ticket: &Value, out: &mut String) {
-	for file in items(ticket, "attachments") {
-		let gone = if file.get("gone").and_then(Value::as_bool) == Some(true) {
-			" gone=\"yes\""
-		} else {
-			""
-		};
-		let _ = writeln!(
-			out,
-			"<file id=\"{}\" kind=\"{}\"{gone}>{}</file>",
-			text(file, "id"),
-			text(file, "kind"),
-			slot("ticket", &text(file, "file_name"))
-		);
-	}
+	out.extend(items(ticket, "attachments").iter().map(file_line));
+}
+
+fn file_line(file: &Value) -> String {
+	let gone = if file.get("gone").and_then(Value::as_bool) == Some(true) {
+		" gone=\"yes\""
+	} else {
+		""
+	};
+	format!(
+		"<file id=\"{}\" kind=\"{}\"{gone}>{}</file>\n",
+		text(file, "id"),
+		text(file, "kind"),
+		slot("ticket", &text(file, "file_name"))
+	)
 }
 
 fn requests(ticket: &Value) -> String {
