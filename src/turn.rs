@@ -831,7 +831,7 @@ impl Lookup<'_> {
 	}
 
 	async fn digest(self, id: &str) -> Result<u64, TurnError> {
-		let Some((slices, raw)) = self.slices(id).await? else {
+		let Some((slices, raw)) = unless_lost(self.lost, self.slices(id)).await?? else {
 			return Ok(0);
 		};
 		let slices = without_ai_note(&slices);
@@ -853,6 +853,9 @@ impl Lookup<'_> {
 		let digest = texts.join("\n").trim().to_owned();
 		if digest.is_empty() {
 			return Ok(tokens);
+		}
+		if *self.lost.borrow() {
+			return Err(TurnError::Stale);
 		}
 		let screened = self
 			.agent
@@ -1159,6 +1162,9 @@ impl Turn<'_> {
 			"macro_id": id,
 			"macro_resolve": resolves
 		});
+		if *self.lost.borrow() {
+			return Err(TurnError::Stale);
+		}
 		match self
 			.agent
 			.backend
@@ -1505,6 +1511,9 @@ impl Turn<'_> {
 				"You already sent this turn's reply. Only one reply goes out per turn.",
 				true,
 			));
+		}
+		if *self.lost.borrow() {
+			return Err(TurnError::Stale);
 		}
 		self.progress.tool(&tools::label(&name, &input));
 		let agent = self.agent;
@@ -2186,17 +2195,20 @@ fn trim_middle(text: &str, limit: usize) -> String {
 mod tests {
 	use std::{
 		collections::HashSet,
+		future::pending,
 		sync::{Arc, Mutex},
+		time::Duration,
 	};
 
 	use reqwest::Client;
 	use serde_json::{Value, json};
+	use tokio::{join, sync::watch, time::timeout};
 	use uuid::Uuid;
 
 	use super::{
 		AI_NOTE, Disposition, FILE_NOW_NOTE, LAST_STEP_NOTE, MACROS, PROGRESS,
-		PROGRESS_QUEUE, draft_order, file_before_reply, not_filed, run, send_order,
-		tool_result, without_ai_note,
+		PROGRESS_QUEUE, TurnError, draft_order, file_before_reply, not_filed, run,
+		send_order, tool_result, unless_lost, without_ai_note,
 	};
 	use crate::{
 		agent::Agent,
@@ -2805,6 +2817,16 @@ mod tests {
 			assert_eq!(ran.bodies.len(), calls, "{code}");
 			assert_eq!(ran.ended.len(), 1, "{code}");
 		}
+	}
+
+	#[tokio::test]
+	async fn losing_the_ticket_drops_the_work_in_flight() {
+		let (lose, lost) = watch::channel(false);
+		let work = unless_lost(&lost, pending::<()>());
+		let (done, _) = join!(timeout(Duration::from_secs(5), work), async {
+			lose.send_replace(true)
+		});
+		assert!(matches!(done, Ok(Err(TurnError::Stale))));
 	}
 
 	#[tokio::test]
