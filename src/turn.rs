@@ -39,6 +39,13 @@ const AUDIT_HOLD: &str = "This is the daily check, so nothing goes to the player
 const SLOW_TOOL_NOTE: &str = "That took too long and was stopped. Try something else, \
                               or carry on with what you have.";
 const MAX_STEPS: usize = 40;
+const RECHECK_LIMIT: Duration = Duration::from_secs(5);
+/// Left for the model to answer what the player just wrote.
+const RECHECK_RESERVE: Duration = Duration::from_secs(120);
+const PLAYER_WROTE: &str = "Not done, and neither were the other calls in this \
+                            response: the player wrote again while you were working. \
+                            Read it below, then answer everything in one reply. What \
+                            you were about to send or change may no longer fit.";
 const REPLY_WAITS: &str = "Not done: read the issue result first, then call this again.";
 const SCREENING_WAIT: Duration = Duration::from_secs(15);
 const OVER_BUDGET_CALLS: u32 = 2;
@@ -230,6 +237,8 @@ struct Turn<'a> {
 	/// The last search for a duplicate got no answer.
 	search_down: bool,
 	noted: bool,
+	/// The ticket was read again before the reply, which happens once a turn.
+	rechecked: bool,
 	progress: Progress,
 }
 
@@ -305,6 +314,15 @@ fn send_order(call: &Value) -> u8 {
 		Some("update_ticket") if moves_ticket(call) => 0,
 		Some("request_files") => 1,
 		_ => 2,
+	}
+}
+
+/// Replies, or ends the ticket without one.
+fn answers_player(call: &Value) -> bool {
+	match render::text(call, "name").as_str() {
+		"reply" => true,
+		"update_ticket" => call["input"]["status"] == "resolved",
+		_ => false,
 	}
 }
 
@@ -1576,6 +1594,43 @@ impl Turn<'_> {
 		}
 	}
 
+	/// What the player wrote after the turn read the ticket, checked right
+	/// before the reply goes out or the ticket is resolved.
+	async fn written_meanwhile(
+		&mut self,
+		ticket: &Value,
+		calls: &[Value],
+	) -> Result<Option<String>, TurnError> {
+		if self.rechecked
+			|| self.staff_only()
+			|| self.delivery.is_some()
+			|| self.used_tokens >= self.budget_tokens
+			|| self.deadline.saturating_duration_since(Instant::now()) < RECHECK_RESERVE
+			|| !calls.iter().any(answers_player)
+		{
+			return Ok(None);
+		}
+		self.rechecked = true;
+		let arguments = json!({ "id": self.ticket_id });
+		let call = self
+			.agent
+			.backend
+			.call("get_support_agent_ticket", arguments);
+		let latest = match timeout(RECHECK_LIMIT, call).await {
+			Ok(Ok(latest)) => latest,
+			Err(_) => return Ok(None),
+			Ok(Err(CallFailure::Tool(error))) if ends_turn(&error) => {
+				return Err(TurnError::Stale);
+			}
+			Ok(Err(error)) => {
+				tracing::info!(ticket = %self.ticket_id, %error, "couldn't check for new messages before the reply");
+				return Ok(None);
+			}
+		};
+		let written = render::messages_since(ticket, &latest);
+		Ok((!written.is_empty()).then_some(written))
+	}
+
 	async fn converse(
 		&mut self,
 		ticket: &Value,
@@ -1627,7 +1682,7 @@ impl Turn<'_> {
 		let content = turn_content(render::turn_message(&view), &examples, media);
 		let mut messages = vec![json!({ "role": "user", "content": content })];
 		let mut over_budget_calls = 0;
-		for _ in 0..MAX_STEPS {
+		for step in 1..=MAX_STEPS {
 			if self.used_tokens >= self.budget_tokens {
 				if over_budget_calls >= OVER_BUDGET_CALLS {
 					tracing::info!(ticket = %self.ticket_id, "the turn's token budget is used up");
@@ -1663,6 +1718,19 @@ impl Turn<'_> {
 			} else {
 				let uncategorised = !is_set(ticket, "category");
 				calls.sort_by_key(|call| draft_order(call, uncategorised));
+			}
+			if step < MAX_STEPS
+				&& let Some(written) = self.written_meanwhile(ticket, &calls).await?
+			{
+				let mut results: Vec<Value> = calls
+					.iter()
+					.map(|call| {
+						tool_result(&render::text(call, "id"), PLAYER_WROTE, true)
+					})
+					.collect();
+				results.push(json!({ "type": "text", "text": written }));
+				messages.push(json!({ "role": "user", "content": results }));
+				continue;
 			}
 			let mut reply_waits = false;
 			let mut results = Vec::with_capacity(calls.len() + 1);
@@ -2111,6 +2179,7 @@ async fn take(
 		filing_failed: false,
 		search_down: false,
 		noted: false,
+		rechecked: false,
 		wake,
 		progress: Progress {
 			steps: progress,
@@ -2539,6 +2608,9 @@ mod tests {
 		budget: u64,
 		refuse: Option<(&'static str, u16, &'static str)>,
 		waiting: &'static [&'static str],
+		/// Written while the turn runs, so only later reads of the ticket have
+		/// it.
+		late: Option<Value>,
 		called: Mutex<Vec<String>>,
 		started: Mutex<Vec<Value>>,
 		ended: Mutex<Vec<Value>>,
@@ -2576,7 +2648,20 @@ mod tests {
 					.iter()
 					.map(|reason| json!({ "ticket_id": TICKET, "reason": reason }))
 					.collect(),
-				"get_support_agent_ticket" => self.ticket.clone(),
+				"get_support_agent_ticket" => {
+					let mut ticket = self.ticket.clone();
+					let called = self.called.lock().unwrap();
+					if let Some(late) = &self.late
+						&& called.iter().filter(|called| *called == name).count() > 1
+					{
+						ticket["messages"]
+							.as_array_mut()
+							.unwrap()
+							.push(late.clone());
+						ticket["attachments"] = late["attachments"].clone();
+					}
+					ticket
+				}
 				"support_agent_file_issue" => json!({ "state": "open", "number": 4 }),
 				MACROS => {
 					json!({ "items": [{ "id": "ACK", "name": "hi", "body": "hi" }] })
@@ -2621,8 +2706,9 @@ mod tests {
 					message.stop_reason = Some("tool_use".to_owned());
 					message.content = name
 						.split('+')
-						.map(|name| {
-							json!({ "type": "tool_use", "id": "x", "name": name, "input": { "q": "x", "key": "x", "content": "x" } })
+						.map(|name| match name {
+							"resolve" => json!({ "type": "tool_use", "id": "x", "name": "update_ticket", "input": { "status": "resolved" } }),
+							_ => json!({ "type": "tool_use", "id": "x", "name": name, "input": { "q": "x", "key": "x", "content": "x" } }),
 						})
 						.collect();
 				}
@@ -2659,7 +2745,7 @@ mod tests {
 		let wake = ticket["filing_only"]
 			.as_bool()
 			.map(|_| "file_bug".to_owned());
-		woken_turn(ticket, names, budget, refuse, wake, &[]).await
+		woken_turn(ticket, names, budget, refuse, wake, &[], None).await
 	}
 
 	async fn woken_turn(
@@ -2669,6 +2755,7 @@ mod tests {
 		refuse: Option<(&'static str, u16, &'static str)>,
 		wake: Option<String>,
 		waiting: &'static [&'static str],
+		late: Option<Value>,
 	) -> Ran {
 		let desk = Arc::new(Desk {
 			tools: BACKEND_TOOLS
@@ -2679,6 +2766,7 @@ mod tests {
 			budget,
 			refuse,
 			waiting,
+			late,
 			called: Mutex::default(),
 			started: Mutex::default(),
 			ended: Mutex::default(),
@@ -2719,6 +2807,38 @@ mod tests {
 				"content": "Pressing the search key in the settings screen closes it"
 			}]
 		})
+	}
+
+	#[tokio::test]
+	async fn a_reply_waits_for_what_the_player_wrote_meanwhile() {
+		let ticket = json!({
+			"mode": "send",
+			"category": "bug",
+			"agent_notes": "Opus was brought in, it's on us.",
+			"solve_check": { "choice": "self" },
+			"messages": [{ "id": 1, "author_kind": "contact", "content": "I can't see players" }]
+		});
+		let late =
+			json!({ "id": 2, "author_kind": "contact", "content": "its not fixed" });
+		let steps = &["reply+update_ticket", "reply"];
+		let ran =
+			woken_turn(ticket.clone(), steps, 100_000, None, None, &[], Some(late)).await;
+		assert_eq!(ran.count("support_agent_reply"), 1);
+		assert!(!ran.called("update_support_agent_ticket"));
+		let told = ran.bodies[1]["messages"].to_string();
+		assert!(told.contains("its not fixed"));
+		let late = json!({
+			"id": 2, "author_kind": "contact", "content": "", "attachment_ids": ["f9"],
+			"attachments": [{ "id": "f9", "kind": "log", "file_name": "latest.log" }]
+		});
+		let steps = &["resolve", "reply"];
+		let ran =
+			woken_turn(ticket.clone(), steps, 100_000, None, None, &[], Some(late)).await;
+		assert!(!ran.called("update_support_agent_ticket"));
+		assert!(ran.bodies[1]["messages"].to_string().contains("latest.log"));
+		let quiet = woken_turn(ticket, &["reply"], 100_000, None, None, &[], None).await;
+		assert_eq!(quiet.bodies[0]["messages"].as_array().unwrap().len(), 1);
+		assert_eq!(quiet.count("support_agent_reply"), 1);
 	}
 
 	#[tokio::test]
@@ -2919,7 +3039,16 @@ mod tests {
 		waiting: &'static [&'static str],
 	) -> Ran {
 		let wake = Some(wake.to_owned());
-		woken_turn(whispered_ticket(), names, 100_000, refuse, wake, waiting).await
+		woken_turn(
+			whispered_ticket(),
+			names,
+			100_000,
+			refuse,
+			wake,
+			waiting,
+			None,
+		)
+		.await
 	}
 
 	#[tokio::test]
@@ -2978,7 +3107,7 @@ mod tests {
 		ticket.as_object_mut().unwrap().remove("whisper_only");
 		let wake = Some("answer_whisper".to_owned());
 		let both = &["message", "answer_whisper"];
-		let ran = woken_turn(ticket, &["reply"], 100_000, None, wake, both).await;
+		let ran = woken_turn(ticket, &["reply"], 100_000, None, wake, both, None).await;
 		assert_eq!(ran.started.len(), 1);
 		assert!(ran.started[0].get("whisper").is_none());
 		let refused = Some(("start_support_agent_turn", 409, "not_agent_owned"));
