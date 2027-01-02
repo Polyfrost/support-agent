@@ -622,6 +622,11 @@ fn chunks(text: &str, size: usize) -> Vec<String> {
 	parts
 }
 
+/// Staff send these images with the macro. The agent's reply goes without them.
+fn has_images(entry: &Value) -> bool {
+	entry.get("images").and_then(Value::as_u64) > Some(0)
+}
+
 fn macro_text(entry: &Value) -> String {
 	["content", "body", "text"]
 		.iter()
@@ -1076,6 +1081,7 @@ impl Turn<'_> {
 		let entries: Vec<&Value> = list(&macros, "items")
 			.iter()
 			.filter(|entry| entry.get("stale").and_then(Value::as_bool) != Some(true))
+			.filter(|entry| !has_images(entry))
 			.filter(|entry| {
 				["tags", "requests"].iter().all(|key| {
 					entry
@@ -2342,8 +2348,8 @@ mod tests {
 
 	use super::{
 		AI_NOTE, Disposition, FILE_NOW_NOTE, LAST_STEP_NOTE, MACROS, PROGRESS,
-		PROGRESS_QUEUE, draft_order, file_before_reply, not_filed, run, send_order,
-		tool_result, without_ai_note,
+		PROGRESS_QUEUE, draft_order, file_before_reply, has_images, not_filed, run,
+		send_order, tool_result, without_ai_note,
 	};
 	use crate::{
 		agent::Agent,
@@ -2353,6 +2359,13 @@ mod tests {
 		media,
 		tools::BACKEND_TOOLS,
 	};
+
+	#[test]
+	fn a_macro_with_images_is_not_sent_without_a_look_at_its_text() {
+		assert!(has_images(&json!({ "body": "See the picture", "images": 1 })));
+		assert!(!has_images(&json!({ "body": "Restart the game", "images": 0 })));
+		assert!(!has_images(&json!({ "body": "Restart the game" })));
+	}
 
 	struct WhisperTicket {
 		tools: HashSet<String>,
