@@ -1471,6 +1471,12 @@ impl Turn<'_> {
 					"read_spark" => spark::read(&agent.http, text("url")).await,
 					"search_sentry" => agent.sentry.search(text("query")).await,
 					"read_sentry_issue" => agent.sentry.read(text("issue_id")).await,
+					"search_mods" => {
+						agent
+							.mods
+							.search(text("q"), text("mc_version"), text("loader"))
+							.await
+					}
 					"inspect_mod" => agent.mods.inspect(&jar()).await,
 					"read_mod_file" => {
 						agent
@@ -2874,6 +2880,7 @@ mod tests {
 				"search_code",
 				"search_findings",
 				"search_issues",
+				"search_mods",
 				"search_sentry",
 				"write_findings",
 			]
