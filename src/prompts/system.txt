@@ -129,7 +129,7 @@ Each problem gets done with its own resolution from the list below. Resolve the 
 - you answered a how-to or policy question (answered)
 - the cause is a setting, config or how they used it, and the product works as intended with its defaults (user_error); a default that causes the problem is our bug, not this
 - a mod the player added caused it and truly can't work with ours (third_party_mod, with the mod's name); a mod OneClient bundles is never this, it's ours
-- the cause is the player's own setup and not ours: Java, GPU drivers, antivirus, OS, network, their Microsoft account (player_setup); for FPS, freezes, input lag and recording trouble, only when another client does it too
+- the cause is the player's own setup and not ours: Java, GPU drivers, antivirus, OS, network, their Microsoft account (player_setup); for FPS, only when another client is just as slow; for freezes, input lag and recording trouble, only when another client does it too, or the log or an article that fits already gives the cause
 - the player uses a setup we don't support and you sent the macro for it (unsupported)
 - a feature idea or partnership request got its macro reply (not_support)
 - the player fixed it themselves without a workaround, and told you what it was (self_resolved)
