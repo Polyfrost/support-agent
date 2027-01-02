@@ -16,6 +16,7 @@ pub const LOCAL_TOOLS: &[&str] = &[
 	"read_spark",
 	"search_sentry",
 	"read_sentry_issue",
+	"search_mods",
 	"inspect_mod",
 	"read_mod_file",
 	"decompile_class",
@@ -110,9 +111,26 @@ pub fn allowed_when_filing(name: &str) -> bool {
 	FILING_TOOLS.contains(&name) || LOCAL_TOOLS.contains(&name)
 }
 
-pub fn for_filing(mut offered: Value) -> Value {
+/// What a turn may do when it only answers a staff whisper: look things up and
+/// post the answer as a note.
+const WHISPER_TOOLS: &[&str] = &[
+	"read_log",
+	"search_articles",
+	"read_article",
+	"release_notes",
+	"search_issues",
+	"search_findings",
+	"read_findings",
+	"add_note",
+];
+
+pub fn allowed_when_whispering(name: &str) -> bool {
+	WHISPER_TOOLS.contains(&name) || LOCAL_TOOLS.contains(&name)
+}
+
+pub fn only(mut offered: Value, allowed: fn(&str) -> bool) -> Value {
 	if let Some(all) = offered.as_array_mut() {
-		all.retain(|tool| tool["name"].as_str().is_some_and(allowed_when_filing));
+		all.retain(|tool| tool["name"].as_str().is_some_and(allowed));
 	}
 	offered
 }
@@ -247,7 +265,9 @@ pub fn definitions() -> Value {
 			"Search the support macros (saved replies). Returns ids, names and template \
 			 text with {{player}}-style blanks. Use read_macro for the text filled in \
 			 for this ticket, and send the macro's id as macro_id with reply when you \
-			 use it.",
+			 use it. images is how many pictures staff send with it. Your reply goes \
+			 without them, so never point at a picture: say what to do in words, and \
+			 don't use the macro if its text makes no sense without them.",
 			object(
 				&json!({
 					"q": {"type": "string", "description": "Words from the macro's name or text."},
@@ -258,7 +278,8 @@ pub fn definitions() -> Value {
 		),
 		tool(
 			"read_macro",
-			"Read one macro filled in for this ticket, ready to send.",
+			"Read one macro filled in for this ticket. Ready to send, unless images is \
+			 above 0: those pictures don't go with your reply.",
 			object(
 				&json!({"macro_id": {"type": "string", "description": "The macro's id from list_macros."}}),
 				&["macro_id"]
@@ -363,6 +384,23 @@ pub fn definitions() -> Value {
 			object(
 				&json!({"issue_id": {"type": "string", "description": "The issue id or short id from search_sentry, such as ONECONFIG-1A."}}),
 				&["issue_id"]
+			)
+		),
+		tool(
+			"search_mods",
+			"Search Modrinth for mods, shaders and packs by name or by what they do. \
+			 Returns each one's slug, title, author, downloads, type, loaders and \
+			 description. Use it when the player names a mod you don't know, or asks \
+			 for something a mod could do. Every word has to match, so use one or two \
+			 key words and leave out \"mod\" and \"the\". Different mods often share a \
+			 name, so give the player's Minecraft version when you know it.",
+			object(
+				&json!({
+					"q": {"type": "string", "maxLength": 80, "description": "The mod's name, or one or two key words for what it does, such as bedwars tab. Nothing about the player."},
+					"mc_version": {"type": "string", "description": "The player's Minecraft version, such as 1.21.4."},
+					"loader": {"type": "string", "description": "fabric, quilt, forge, neoforge or ornithe."}
+				}),
+				&["q"]
 			)
 		),
 		tool(
@@ -708,6 +746,7 @@ pub fn label(name: &str, input: &Value) -> String {
 		"read_spark" => "Reading a spark profile".to_owned(),
 		"search_sentry" => format!("Searching Sentry: {}", field("query")),
 		"read_sentry_issue" => format!("Reading Sentry issue {}", field("issue_id")),
+		"search_mods" => format!("Searching Modrinth: {}", field("q")),
 		"inspect_mod" => format!("Inspecting the mod jar: {}", field("mod")),
 		"read_mod_file" => {
 			format!(

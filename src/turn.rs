@@ -14,6 +14,7 @@ use crate::{
 	agent::{self, Agent, CLASSIFY, DIGEST, MACRO},
 	anthropic::{CallError, Message, Model},
 	backend::{CallFailure, ToolError},
+	events::{self, ANSWER_WHISPER},
 	media,
 	mods::Source,
 	render::{self, Digest, KbArticle, RawSlice, TurnMessage, TurnView},
@@ -38,6 +39,13 @@ const AUDIT_HOLD: &str = "This is the daily check, so nothing goes to the player
 const SLOW_TOOL_NOTE: &str = "That took too long and was stopped. Try something else, \
                               or carry on with what you have.";
 const MAX_STEPS: usize = 40;
+const RECHECK_LIMIT: Duration = Duration::from_secs(5);
+/// Left for the model to answer what the player just wrote.
+const RECHECK_RESERVE: Duration = Duration::from_secs(120);
+const PLAYER_WROTE: &str = "Not done, and neither were the other calls in this \
+                            response: the player wrote again while you were working. \
+                            Read it below, then answer everything in one reply. What \
+                            you were about to send or change may no longer fit.";
 const REPLY_WAITS: &str = "Not done: read the issue result first, then call this again.";
 const SCREENING_WAIT: Duration = Duration::from_secs(15);
 const OVER_BUDGET_CALLS: u32 = 2;
@@ -119,6 +127,12 @@ const FILE_NOW_NOTE: &str = "Stop looking things up. File or link the bug now if
                              enough and already checked for a duplicate, or leave a \
                              one-line note on what is missing.";
 
+const WHISPER_ONLY: &str = "Not done: staff have this ticket. This turn can only look \
+                            things up and answer the whisper with one add_note.";
+const WHISPER_OVER: &str = "Not done: the whisper is answered, so this turn is over.";
+const ANSWER_NOW_NOTE: &str = "Stop looking things up. Answer the whisper now with \
+                               add_note, and say what you couldn't check.";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Disposition {
 	Done,
@@ -163,16 +177,6 @@ enum TurnError {
 enum Slow {
 	NoTime,
 	TimedOut,
-}
-
-impl Slow {
-	fn note(&self, filing: bool) -> &'static str {
-		match self {
-			Self::NoTime if filing => FILE_NOW_NOTE,
-			Self::NoTime => NO_TIME_NOTE,
-			Self::TimedOut => SLOW_TOOL_NOTE,
-		}
-	}
 }
 
 #[derive(Debug, Deserialize)]
@@ -225,12 +229,16 @@ struct Turn<'a> {
 	wake: Option<String>,
 	/// Staff have the ticket, so the turn only files or links the bug.
 	filing: bool,
+	/// Staff have the ticket, so the turn only answers their whisper.
+	whisper: bool,
 	filed: bool,
 	/// GitHub or the backend was down when the bug was filed or linked.
 	filing_failed: bool,
 	/// The last search for a duplicate got no answer.
 	search_down: bool,
 	noted: bool,
+	/// The ticket was read again before the reply, which happens once a turn.
+	rechecked: bool,
 	progress: Progress,
 	lost: watch::Receiver<bool>,
 }
@@ -333,6 +341,15 @@ fn send_order(call: &Value) -> u8 {
 		Some("update_ticket") if moves_ticket(call) => 0,
 		Some("request_files") => 1,
 		_ => 2,
+	}
+}
+
+/// Replies, or ends the ticket without one.
+fn answers_player(call: &Value) -> bool {
+	match render::text(call, "name").as_str() {
+		"reply" => true,
+		"update_ticket" => call["input"]["status"] == "resolved",
+		_ => false,
 	}
 }
 
@@ -630,6 +647,11 @@ fn chunks(text: &str, size: usize) -> Vec<String> {
 		parts.push(current);
 	}
 	parts
+}
+
+/// Staff send these images with the macro. The agent's reply goes without them.
+fn has_images(entry: &Value) -> bool {
+	entry.get("images").and_then(Value::as_u64) > Some(0)
 }
 
 fn macro_text(entry: &Value) -> String {
@@ -1089,6 +1111,7 @@ impl Turn<'_> {
 		let entries: Vec<&Value> = list(&macros, "items")
 			.iter()
 			.filter(|entry| entry.get("stale").and_then(Value::as_bool) != Some(true))
+			.filter(|entry| !has_images(entry))
 			.filter(|entry| {
 				["tags", "requests"].iter().all(|key| {
 					entry
@@ -1228,7 +1251,7 @@ impl Turn<'_> {
 			for result in done {
 				match result {
 					Ok(used) => tokens += used,
-					Err(TurnError::HandedOff) if self.filing => {}
+					Err(TurnError::HandedOff) if self.staff_only() => {}
 					Err(error) => {
 						failure.get_or_insert(error);
 					}
@@ -1352,9 +1375,32 @@ impl Turn<'_> {
 		self.filing && (self.filed || self.filing_failed)
 	}
 
-	/// These notes ask for a reply, which a filing turn can't send.
+	/// Nothing in the turn may reach the player.
+	const fn staff_only(&self) -> bool {
+		self.filing || self.whisper
+	}
+
+	/// The backend ends the turn with the answer.
+	const fn whisper_over(&self) -> bool {
+		self.whisper && self.noted
+	}
+
+	/// These notes ask for a reply, which a turn for staff can't send.
 	fn stop_note(&self, note: &'static str) -> &'static str {
-		if self.filing { FILE_NOW_NOTE } else { note }
+		if self.whisper {
+			ANSWER_NOW_NOTE
+		} else if self.filing {
+			FILE_NOW_NOTE
+		} else {
+			note
+		}
+	}
+
+	fn slow_note(&self, slow: &Slow) -> &'static str {
+		match slow {
+			Slow::NoTime => self.stop_note(NO_TIME_NOTE),
+			Slow::TimedOut => SLOW_TOOL_NOTE,
+		}
 	}
 
 	fn slow_tools(&self) -> bool {
@@ -1397,6 +1443,12 @@ impl Turn<'_> {
 		let input = block.get("input").cloned().unwrap_or_else(|| json!({}));
 		if self.filing && !tools::allowed_when_filing(&name) {
 			return Ok(tool_result(&id, FILING_ONLY, true));
+		}
+		if self.whisper && !tools::allowed_when_whispering(&name) {
+			return Ok(tool_result(&id, WHISPER_ONLY, true));
+		}
+		if self.whisper_over() {
+			return Ok(tool_result(&id, WHISPER_OVER, true));
 		}
 		if self.filing_over() && files_bug(block) {
 			return Ok(tool_result(&id, FILING_OVER, true));
@@ -1461,6 +1513,12 @@ impl Turn<'_> {
 					"read_spark" => spark::read(&agent.http, text("url")).await,
 					"search_sentry" => agent.sentry.search(text("query")).await,
 					"read_sentry_issue" => agent.sentry.read(text("issue_id")).await,
+					"search_mods" => {
+						agent
+							.mods
+							.search(text("q"), text("mc_version"), text("loader"))
+							.await
+					}
 					"inspect_mod" => agent.mods.inspect(&jar()).await,
 					"read_mod_file" => {
 						agent
@@ -1478,7 +1536,7 @@ impl Turn<'_> {
 			let result = match self.timed(work).await? {
 				Ok(result) => result,
 				Err(slow) => {
-					return Ok(tool_result(&id, slow.note(self.filing), true));
+					return Ok(tool_result(&id, self.slow_note(&slow), true));
 				}
 			};
 			let source = match name.as_str() {
@@ -1525,7 +1583,7 @@ impl Turn<'_> {
 				Ok(called) => called,
 				Err(slow) => {
 					self.search_down |= name == "search_issues";
-					return Ok(tool_result(&id, slow.note(self.filing), true));
+					return Ok(tool_result(&id, self.slow_note(&slow), true));
 				}
 			}
 		} else {
@@ -1581,6 +1639,43 @@ impl Turn<'_> {
 		}
 	}
 
+	/// What the player wrote after the turn read the ticket, checked right
+	/// before the reply goes out or the ticket is resolved.
+	async fn written_meanwhile(
+		&mut self,
+		ticket: &Value,
+		calls: &[Value],
+	) -> Result<Option<String>, TurnError> {
+		if self.rechecked
+			|| self.staff_only()
+			|| self.delivery.is_some()
+			|| self.used_tokens >= self.budget_tokens
+			|| self.deadline.saturating_duration_since(Instant::now()) < RECHECK_RESERVE
+			|| !calls.iter().any(answers_player)
+		{
+			return Ok(None);
+		}
+		self.rechecked = true;
+		let arguments = json!({ "id": self.ticket_id });
+		let call = self
+			.agent
+			.backend
+			.call("get_support_agent_ticket", arguments);
+		let latest = match timeout(RECHECK_LIMIT, call).await {
+			Ok(Ok(latest)) => latest,
+			Err(_) => return Ok(None),
+			Ok(Err(CallFailure::Tool(error))) if ends_turn(&error) => {
+				return Err(TurnError::Stale);
+			}
+			Ok(Err(error)) => {
+				tracing::info!(ticket = %self.ticket_id, %error, "couldn't check for new messages before the reply");
+				return Ok(None);
+			}
+		};
+		let written = render::messages_since(ticket, &latest);
+		Ok((!written.is_empty()).then_some(written))
+	}
+
 	async fn converse(
 		&mut self,
 		ticket: &Value,
@@ -1591,7 +1686,7 @@ impl Turn<'_> {
 		media: Vec<Value>,
 	) -> Result<Outcome, TurnError> {
 		let notes = render::text(ticket, "agent_notes");
-		let opus_on = self.opus() && !self.filing;
+		let opus_on = self.opus() && !self.staff_only();
 		let mut model = if opus_on && opus_issue_open(&notes) {
 			Model::Opus
 		} else {
@@ -1614,8 +1709,13 @@ impl Turn<'_> {
 			self.link_approval_timeout_secs,
 		);
 		let mut tools = self.agent.tools().await;
-		let examples = if self.filing {
-			tools = tools::for_filing(tools);
+		let examples = if self.staff_only() {
+			let allowed = if self.whisper {
+				tools::allowed_when_whispering
+			} else {
+				tools::allowed_when_filing
+			};
+			tools = tools::only(tools, allowed);
 			String::new()
 		} else {
 			self.agent.examples(
@@ -1627,7 +1727,7 @@ impl Turn<'_> {
 		let content = turn_content(render::turn_message(&view), &examples, media);
 		let mut messages = vec![json!({ "role": "user", "content": content })];
 		let mut over_budget_calls = 0;
-		for _ in 0..MAX_STEPS {
+		for step in 1..=MAX_STEPS {
 			if self.used_tokens >= self.budget_tokens {
 				if over_budget_calls >= OVER_BUDGET_CALLS {
 					tracing::info!(ticket = %self.ticket_id, "the turn's token budget is used up");
@@ -1663,6 +1763,19 @@ impl Turn<'_> {
 			} else {
 				let uncategorised = !is_set(ticket, "category");
 				calls.sort_by_key(|call| draft_order(call, uncategorised));
+			}
+			if step < MAX_STEPS
+				&& let Some(written) = self.written_meanwhile(ticket, &calls).await?
+			{
+				let mut results: Vec<Value> = calls
+					.iter()
+					.map(|call| {
+						tool_result(&render::text(call, "id"), PLAYER_WROTE, true)
+					})
+					.collect();
+				results.push(json!({ "type": "text", "text": written }));
+				messages.push(json!({ "role": "user", "content": results }));
+				continue;
 			}
 			let mut reply_waits = false;
 			let mut results = Vec::with_capacity(calls.len() + 1);
@@ -1702,7 +1815,7 @@ impl Turn<'_> {
 						)
 					}) && results.iter().all(|result| !is_set(result, "is_error"));
 			messages.push(json!({ "role": "user", "content": results }));
-			if self.handed || wrapped_up || self.filing_over() {
+			if self.handed || wrapped_up || self.filing_over() || self.whisper_over() {
 				break;
 			}
 		}
@@ -1725,6 +1838,11 @@ impl Turn<'_> {
 		.await;
 		let mut ticket = ticket?;
 		self.filing = render::flag(&ticket, "filing_only");
+		if self.whisper != render::flag(&ticket, "whisper_only") {
+			return Err(TurnError::Failed(
+				"the backend didn't start the kind of turn asked for".to_owned(),
+			));
+		}
 		let history = history?;
 		let incidents = incidents?;
 		if let Some(wake) = self.wake.clone()
@@ -1732,27 +1850,30 @@ impl Turn<'_> {
 		{
 			fields.insert("wake".to_owned(), Value::String(wake));
 		}
-		if let Some(outcome) = self.acknowledge(&ticket).await? {
+		if !self.whisper
+			&& let Some(outcome) = self.acknowledge(&ticket).await?
+		{
 			return Ok(outcome);
 		}
 		let persona = ticket.get("persona").and_then(Value::as_str);
 		let agent = self.agent;
 		let audit_only = self.audit_only();
-		let needs_articles = !audit_only && !self.filing;
+		let needs_articles = !audit_only && !self.staff_only();
 		let wanted = if audit_only {
 			Vec::new()
 		} else {
 			agent.media_seen.lock().map_or_else(
 				|_| Vec::new(),
 				|seen| {
-					// A filing turn needs the clip of the bug, even an old one.
-					media::wanted(&ticket, |id| !self.filing && seen.contains(id))
+					// A turn for staff needs the clip of the bug, even an old one.
+					media::wanted(&ticket, |id| !self.staff_only() && seen.contains(id))
 				},
 			)
 		};
 		let new_media = !wanted.is_empty() && agent.backend.has_tool(media::TOOL).await;
 		if !self.agent.loop_voice(self.prompt_version, persona)
 			&& !new_media
+			&& !self.whisper
 			&& let Some(outcome) = self.pick_macro(&ticket, history.as_ref()).await?
 		{
 			return Ok(outcome);
@@ -1809,6 +1930,11 @@ impl Turn<'_> {
 		{
 			return Err(TurnError::Failed(
 				"the filing turn didn't get what it needed to file the bug".to_owned(),
+			));
+		}
+		if self.whisper && !self.noted {
+			return Err(TurnError::Failed(
+				"the turn ended without an answer to the whisper".to_owned(),
 			));
 		}
 		// Only after a finished turn, so a failed or stale one shows the media again.
@@ -1966,9 +2092,55 @@ pub async fn run(
 	ticket_id: Uuid,
 	wake: Option<String>,
 ) -> Disposition {
+	let asked = wake
+		.as_deref()
+		.is_some_and(|wake| wake.split(", ").any(|reason| reason == ANSWER_WHISPER));
+	if !asked {
+		return Box::pin(take(agent, ticket_id, wake, false)).await;
+	}
+	let waiting = match events::waiting_for(&agent, ticket_id).await {
+		Ok(waiting) => waiting,
+		Err(error) => {
+			tracing::warn!(%error, "couldn't check whether a whisper still waits");
+			return Disposition::RetryAfter(Duration::from_secs(30));
+		}
+	};
+	let others = wake
+		.iter()
+		.flat_map(|wake| wake.split(", "))
+		.filter(|reason| *reason != ANSWER_WHISPER)
+		.collect::<Vec<_>>()
+		.join(", ");
+	let whispered = waiting.iter().any(|reason| reason == ANSWER_WHISPER);
+	// The player's turn goes first. The backend offers the whisper again after it.
+	if !others.is_empty() || waiting.iter().any(|reason| reason != ANSWER_WHISPER) {
+		let wake = Some(others).filter(|others| !others.is_empty());
+		let done = Box::pin(take(agent.clone(), ticket_id, wake, false)).await;
+		if done != Disposition::Drop || !whispered {
+			return done;
+		}
+	}
+	if whispered {
+		Box::pin(take(agent, ticket_id, None, true)).await
+	} else {
+		Disposition::Drop
+	}
+}
+
+async fn take(
+	agent: Arc<Agent>,
+	ticket_id: Uuid,
+	wake: Option<String>,
+	whisper: bool,
+) -> Disposition {
+	let arguments = if whisper {
+		json!({ "id": ticket_id, "whisper": true })
+	} else {
+		json!({ "id": ticket_id })
+	};
 	let started = match agent
 		.backend
-		.call("start_support_agent_turn", json!({ "id": ticket_id }))
+		.call("start_support_agent_turn", arguments)
 		.await
 	{
 		Ok(started) => started,
@@ -2048,10 +2220,12 @@ pub async fn run(
 		filing: wake
 			.as_deref()
 			.is_some_and(|wake| wake.split(", ").any(|reason| reason == FILE_BUG)),
+		whisper,
 		filed: false,
 		filing_failed: false,
 		search_down: false,
 		noted: false,
+		rechecked: false,
 		wake,
 		progress: Progress {
 			steps: progress,
@@ -2088,7 +2262,7 @@ pub async fn run(
 	};
 	if let Some((model, body, started_at)) = turn.last_request.take()
 		&& agent.config.keepalive
-		&& !turn.filing
+		&& !turn.staff_only()
 		&& result.is_ok()
 	{
 		agent
@@ -2100,6 +2274,17 @@ pub async fn run(
 			tracing::info!(ticket = %ticket_id, outcome = outcome.as_str(), wrote = turn.wrote, "turn ended");
 			turn.end(outcome).await;
 			Disposition::Done
+		}
+		Err(error) if turn.whisper => {
+			tracing::warn!(ticket = %ticket_id, ?error, answered = turn.noted, "the whisper turn stopped early");
+			if turn.noted {
+				turn.end(Outcome::Noted).await;
+			} else {
+				turn.end_outside_breaker("The turn to answer the whisper didn't finish.")
+					.await;
+			}
+			// The backend offers the turn again itself.
+			Disposition::Drop
 		}
 		Err(error) if turn.filing => {
 			tracing::warn!(ticket = %ticket_id, ?error, filed = turn.filed, "the filing turn stopped early");
@@ -2207,8 +2392,8 @@ mod tests {
 
 	use super::{
 		AI_NOTE, Disposition, FILE_NOW_NOTE, LAST_STEP_NOTE, MACROS, PROGRESS,
-		PROGRESS_QUEUE, TurnError, draft_order, file_before_reply, not_filed, run,
-		send_order, tool_result, unless_lost, without_ai_note,
+		PROGRESS_QUEUE, TurnError, draft_order, file_before_reply, has_images, not_filed,
+		run, send_order, tool_result, unless_lost, without_ai_note,
 	};
 	use crate::{
 		agent::Agent,
@@ -2218,6 +2403,13 @@ mod tests {
 		media,
 		tools::BACKEND_TOOLS,
 	};
+
+	#[test]
+	fn a_macro_with_images_is_not_sent_without_a_look_at_its_text() {
+		assert!(has_images(&json!({ "body": "See the picture", "images": 1 })));
+		assert!(!has_images(&json!({ "body": "Restart the game", "images": 0 })));
+		assert!(!has_images(&json!({ "body": "Restart the game" })));
+	}
 
 	struct WhisperTicket {
 		tools: HashSet<String>,
@@ -2465,12 +2657,19 @@ mod tests {
 		assert!(not_filed(&tool_result("a", "GitHub is down", true)));
 	}
 
+	const TICKET: Uuid = Uuid::from_u128(7);
+
 	struct Desk {
 		tools: HashSet<String>,
 		ticket: Value,
 		budget: u64,
 		refuse: Option<(&'static str, u16, &'static str)>,
+		waiting: &'static [&'static str],
+		/// Written while the turn runs, so only later reads of the ticket have
+		/// it.
+		late: Option<Value>,
 		called: Mutex<Vec<String>>,
+		started: Mutex<Vec<Value>>,
 		ended: Mutex<Vec<Value>>,
 	}
 
@@ -2492,13 +2691,34 @@ mod tests {
 				}));
 			}
 			Ok(match name {
-				"start_support_agent_turn" => json!({
-					"turn_id": Uuid::now_v7(),
-					"key_ref": "test",
-					"models": ["haiku", "sonnet", "opus"],
-					"budget": { "tokens": self.budget }
-				}),
-				"get_support_agent_ticket" => self.ticket.clone(),
+				"start_support_agent_turn" => {
+					self.started.lock().unwrap().push(arguments);
+					json!({
+						"turn_id": Uuid::now_v7(),
+						"key_ref": "test",
+						"models": ["haiku", "sonnet", "opus"],
+						"budget": { "tokens": self.budget }
+					})
+				}
+				"support_agent_work" => self
+					.waiting
+					.iter()
+					.map(|reason| json!({ "ticket_id": TICKET, "reason": reason }))
+					.collect(),
+				"get_support_agent_ticket" => {
+					let mut ticket = self.ticket.clone();
+					let called = self.called.lock().unwrap();
+					if let Some(late) = &self.late
+						&& called.iter().filter(|called| *called == name).count() > 1
+					{
+						ticket["messages"]
+							.as_array_mut()
+							.unwrap()
+							.push(late.clone());
+						ticket["attachments"] = late["attachments"].clone();
+					}
+					ticket
+				}
 				"support_agent_file_issue" => json!({ "state": "open", "number": 4 }),
 				MACROS => {
 					json!({ "items": [{ "id": "ACK", "name": "hi", "body": "hi" }] })
@@ -2543,8 +2763,9 @@ mod tests {
 					message.stop_reason = Some("tool_use".to_owned());
 					message.content = name
 						.split('+')
-						.map(|name| {
-							json!({ "type": "tool_use", "id": "x", "name": name, "input": { "q": "x", "key": "x", "content": "x" } })
+						.map(|name| match name {
+							"resolve" => json!({ "type": "tool_use", "id": "x", "name": "update_ticket", "input": { "status": "resolved" } }),
+							_ => json!({ "type": "tool_use", "id": "x", "name": name, "input": { "q": "x", "key": "x", "content": "x" } }),
 						})
 						.collect();
 				}
@@ -2557,6 +2778,7 @@ mod tests {
 	struct Ran {
 		disposition: Disposition,
 		called: Vec<String>,
+		started: Vec<Value>,
 		ended: Vec<Value>,
 		bodies: Vec<Value>,
 	}
@@ -2577,6 +2799,21 @@ mod tests {
 		budget: u64,
 		refuse: Option<(&'static str, u16, &'static str)>,
 	) -> Ran {
+		let wake = ticket["filing_only"]
+			.as_bool()
+			.map(|_| "file_bug".to_owned());
+		woken_turn(ticket, names, budget, refuse, wake, &[], None).await
+	}
+
+	async fn woken_turn(
+		ticket: Value,
+		names: &'static [&'static str],
+		budget: u64,
+		refuse: Option<(&'static str, u16, &'static str)>,
+		wake: Option<String>,
+		waiting: &'static [&'static str],
+		late: Option<Value>,
+	) -> Ran {
 		let desk = Arc::new(Desk {
 			tools: BACKEND_TOOLS
 				.iter()
@@ -2585,7 +2822,10 @@ mod tests {
 			ticket,
 			budget,
 			refuse,
+			waiting,
+			late,
 			called: Mutex::default(),
+			started: Mutex::default(),
 			ended: Mutex::default(),
 		});
 		let model = Arc::new(Steps {
@@ -2602,13 +2842,11 @@ mod tests {
 			Uuid::now_v7(),
 		);
 		agent.media_seen.lock().unwrap().insert("clip".to_owned());
-		let wake = desk.ticket["filing_only"]
-			.as_bool()
-			.map(|_| "file_bug".to_owned());
-		let disposition = run(Arc::new(agent), Uuid::now_v7(), wake).await;
+		let disposition = run(Arc::new(agent), TICKET, wake).await;
 		Ran {
 			disposition,
 			called: desk.called.lock().unwrap().clone(),
+			started: desk.started.lock().unwrap().clone(),
 			ended: desk.ended.lock().unwrap().clone(),
 			bodies: model.bodies.lock().unwrap().clone(),
 		}
@@ -2626,6 +2864,38 @@ mod tests {
 				"content": "Pressing the search key in the settings screen closes it"
 			}]
 		})
+	}
+
+	#[tokio::test]
+	async fn a_reply_waits_for_what_the_player_wrote_meanwhile() {
+		let ticket = json!({
+			"mode": "send",
+			"category": "bug",
+			"agent_notes": "Opus was brought in, it's on us.",
+			"solve_check": { "choice": "self" },
+			"messages": [{ "id": 1, "author_kind": "contact", "content": "I can't see players" }]
+		});
+		let late =
+			json!({ "id": 2, "author_kind": "contact", "content": "its not fixed" });
+		let steps = &["reply+update_ticket", "reply"];
+		let ran =
+			woken_turn(ticket.clone(), steps, 100_000, None, None, &[], Some(late)).await;
+		assert_eq!(ran.count("support_agent_reply"), 1);
+		assert!(!ran.called("update_support_agent_ticket"));
+		let told = ran.bodies[1]["messages"].to_string();
+		assert!(told.contains("its not fixed"));
+		let late = json!({
+			"id": 2, "author_kind": "contact", "content": "", "attachment_ids": ["f9"],
+			"attachments": [{ "id": "f9", "kind": "log", "file_name": "latest.log" }]
+		});
+		let steps = &["resolve", "reply"];
+		let ran =
+			woken_turn(ticket.clone(), steps, 100_000, None, None, &[], Some(late)).await;
+		assert!(!ran.called("update_support_agent_ticket"));
+		assert!(ran.bodies[1]["messages"].to_string().contains("latest.log"));
+		let quiet = woken_turn(ticket, &["reply"], 100_000, None, None, &[], None).await;
+		assert_eq!(quiet.bodies[0]["messages"].as_array().unwrap().len(), 1);
+		assert_eq!(quiet.count("support_agent_reply"), 1);
 	}
 
 	#[tokio::test]
@@ -2667,6 +2937,7 @@ mod tests {
 				"search_code",
 				"search_findings",
 				"search_issues",
+				"search_mods",
 				"search_sentry",
 				"write_findings",
 			]
@@ -2800,6 +3071,113 @@ mod tests {
 		assert!(!ran.called("support_agent_handoff"));
 		assert!(ran.called("support_agent_file_issue"));
 		assert_eq!(ran.ended[0]["outcome"], "noted");
+	}
+
+	fn whispered_ticket() -> Value {
+		json!({
+			"mode": "send",
+			"owner": "staff",
+			"category": "bug",
+			"whisper_only": true,
+			"whispers_to_answer": [9],
+			"whispers": [{ "id": 9, "author_name": "Mina", "content": "is this ours?" }],
+			"messages": [{
+				"author_kind": "contact",
+				"content": "human",
+				"triage": "classify"
+			}]
+		})
+	}
+
+	async fn answer(
+		names: &'static [&'static str],
+		refuse: Option<(&'static str, u16, &'static str)>,
+		wake: &str,
+		waiting: &'static [&'static str],
+	) -> Ran {
+		let wake = Some(wake.to_owned());
+		woken_turn(
+			whispered_ticket(),
+			names,
+			100_000,
+			refuse,
+			wake,
+			waiting,
+			None,
+		)
+		.await
+	}
+
+	#[tokio::test]
+	async fn a_whisper_turn_only_looks_things_up_and_posts_one_note() {
+		let ran = answer(
+			&[
+				"reply+request_files+update_ticket+escalate+hand_off",
+				"file_issue+link_issue+write_findings+join_incident",
+				"search_issues+add_note+add_note",
+				"add_note",
+			],
+			None,
+			"answer_whisper",
+			&["answer_whisper"],
+		)
+		.await;
+		assert_eq!(ran.started[0]["whisper"], true);
+		for tool in [
+			"support_agent_reply",
+			"support_agent_requests",
+			"update_support_agent_ticket",
+			"support_agent_escalate",
+			"support_agent_handoff",
+			"support_agent_file_issue",
+			"support_agent_link_issue",
+			"support_agent_write_findings",
+			"support_agent_join_incident",
+		] {
+			assert!(!ran.called(tool), "{tool}");
+		}
+		assert!(ran.called("support_agent_search_issues"));
+		assert_eq!(ran.count("support_agent_note"), 1);
+		assert_eq!(ran.bodies.len(), 3);
+		assert_eq!(ran.ended[0]["outcome"], "noted");
+		assert_eq!(ran.disposition, Disposition::Done);
+	}
+
+	#[tokio::test]
+	async fn a_whisper_turn_without_an_answer_is_left_for_the_backend_to_retry() {
+		for (names, refuse) in [
+			(&["search_issues"][..], None),
+			(&["refuse"], None),
+			(&["add_note"], Some(("support_agent_note", 409, "paused"))),
+		] {
+			let ran = answer(names, refuse, "answer_whisper", &["answer_whisper"]).await;
+			assert_eq!(ran.disposition, Disposition::Drop, "{names:?}");
+			assert_eq!(ran.ended[0]["outcome"], "error", "{names:?}");
+			assert_eq!(ran.ended[0]["skip_breaker"], true, "{names:?}");
+			assert!(!ran.called("support_agent_handoff"), "{names:?}");
+		}
+	}
+
+	#[tokio::test]
+	async fn a_whisper_waits_for_the_players_turn_and_never_runs_twice() {
+		let mut ticket = whispered_ticket();
+		ticket.as_object_mut().unwrap().remove("whisper_only");
+		let wake = Some("answer_whisper".to_owned());
+		let both = &["message", "answer_whisper"];
+		let ran = woken_turn(ticket, &["reply"], 100_000, None, wake, both, None).await;
+		assert_eq!(ran.started.len(), 1);
+		assert!(ran.started[0].get("whisper").is_none());
+		let refused = Some(("start_support_agent_turn", 409, "not_agent_owned"));
+		let ran = answer(
+			&[],
+			refused,
+			"answer_whisper",
+			&["file_bug", "answer_whisper"],
+		)
+		.await;
+		assert_eq!(ran.count("start_support_agent_turn"), 2);
+		let ran = answer(&["add_note"], None, "answer_whisper", &[]).await;
+		assert_eq!(ran.count("start_support_agent_turn"), 0);
 	}
 
 	#[tokio::test]

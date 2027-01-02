@@ -4,7 +4,7 @@ use chrono::{DateTime, FixedOffset};
 use serde_json::Value;
 
 use crate::{
-	agent::{ASKED, CHECK_IN, FILING},
+	agent::{ASKED, CHECK_IN, FILING, WHISPER},
 	anthropic::Model,
 };
 
@@ -319,30 +319,63 @@ fn release_watches(ticket: &Value) -> String {
 		.join("\n")
 }
 
+/// The player's messages in `latest` that `seen` doesn't have yet.
+pub fn messages_since(seen: &Value, latest: &Value) -> String {
+	let known: Vec<String> = items(seen, "messages")
+		.iter()
+		.map(|message| text(message, "id"))
+		.collect();
+	let new: Vec<&Value> = items(latest, "messages")
+		.iter()
+		.filter(|message| {
+			text(message, "author_kind") == "contact"
+				&& !known.contains(&text(message, "id"))
+		})
+		.collect();
+	let mut out: String = new.iter().copied().map(message_line).collect();
+	let sent: Vec<&Value> = new
+		.iter()
+		.flat_map(|message| items(message, "attachment_ids"))
+		.collect();
+	let files: String = items(latest, "attachments")
+		.iter()
+		.filter(|file| file.get("id").is_some_and(|id| sent.contains(&id)))
+		.map(file_line)
+		.collect();
+	if !files.is_empty() {
+		out.push_str(&files);
+		out.push_str("These files were just sent. You get what's in them next turn, so don't ask for them again.\n");
+	}
+	out
+}
+
 fn messages(ticket: &Value) -> impl Iterator<Item = String> {
-	items(ticket, "messages").iter().map(|message| {
-		let files = items(message, "attachment_ids")
-			.iter()
-			.filter_map(Value::as_str)
-			.collect::<Vec<_>>()
-			.join(",");
-		let files = if files.is_empty() {
-			String::new()
-		} else {
-			format!(" files=\"{files}\"")
-		};
-		format!(
-			"<message id=\"{}\" from=\"{}\" at=\"{}\"{files}>{}</message>\n",
-			text(message, "id"),
-			author(&text(message, "author_kind")),
-			text(message, "created_at"),
-			slot("ticket", &text(message, "content"))
-		)
-	})
+	items(ticket, "messages").iter().map(message_line)
+}
+
+fn message_line(message: &Value) -> String {
+	let files = items(message, "attachment_ids")
+		.iter()
+		.filter_map(Value::as_str)
+		.collect::<Vec<_>>()
+		.join(",");
+	let files = if files.is_empty() {
+		String::new()
+	} else {
+		format!(" files=\"{files}\"")
+	};
+	format!(
+		"<message id=\"{}\" from=\"{}\" at=\"{}\"{files}>{}</message>\n",
+		text(message, "id"),
+		author(&text(message, "author_kind")),
+		text(message, "created_at"),
+		slot("ticket", &text(message, "content"))
+	)
 }
 
 fn whispers(ticket: &Value, out: &mut String) {
 	let messages = items(ticket, "messages");
+	let to_answer = items(ticket, "whispers_to_answer");
 	for whisper in items(ticket, "whispers") {
 		let at = time(whisper);
 		let after = messages
@@ -359,10 +392,15 @@ fn whispers(ticket: &Value, out: &mut String) {
 			} else {
 				"staff"
 			};
+		let answer = if whisper.get("id").is_some_and(|id| to_answer.contains(id)) {
+			" answer=\"yes\""
+		} else {
+			""
+		};
 		let _ = writeln!(
 			out,
 			"<whisper from=\"{}\" role=\"{role}\" after=\"{after}\" \
-			 at=\"{}\">{}</whisper>",
+			 at=\"{}\"{answer}>{}</whisper>",
 			attr(&text(whisper, "author_name")),
 			text(whisper, "created_at"),
 			text(whisper, "content")
@@ -371,20 +409,21 @@ fn whispers(ticket: &Value, out: &mut String) {
 }
 
 fn attachments(ticket: &Value, out: &mut String) {
-	for file in items(ticket, "attachments") {
-		let gone = if file.get("gone").and_then(Value::as_bool) == Some(true) {
-			" gone=\"yes\""
-		} else {
-			""
-		};
-		let _ = writeln!(
-			out,
-			"<file id=\"{}\" kind=\"{}\"{gone}>{}</file>",
-			text(file, "id"),
-			text(file, "kind"),
-			slot("ticket", &text(file, "file_name"))
-		);
-	}
+	out.extend(items(ticket, "attachments").iter().map(file_line));
+}
+
+fn file_line(file: &Value) -> String {
+	let gone = if file.get("gone").and_then(Value::as_bool) == Some(true) {
+		" gone=\"yes\""
+	} else {
+		""
+	};
+	format!(
+		"<file id=\"{}\" kind=\"{}\"{gone}>{}</file>\n",
+		text(file, "id"),
+		text(file, "kind"),
+		slot("ticket", &text(file, "file_name"))
+	)
 }
 
 fn requests(ticket: &Value) -> String {
@@ -631,7 +670,21 @@ fn current(view: &TurnView<'_>) -> String {
 	let _ = writeln!(out, "<history>{}</history>", history(view.history));
 	out.push_str("<whispers>\n");
 	whispers(ticket, &mut out);
-	out.push_str("</whispers>\n</ticket>\n");
+	out.push_str("</whispers>\n");
+	let answers = items(ticket, "whisper_answers");
+	if !answers.is_empty() {
+		out.push_str("<whisper_answers>\n");
+		for answer in answers {
+			let _ = writeln!(
+				out,
+				"<answer at=\"{}\">{}</answer>",
+				text(answer, "created_at"),
+				slot("ticket", &text(answer, "content"))
+			);
+		}
+		out.push_str("</whisper_answers>\n");
+	}
+	out.push_str("</ticket>\n");
 	if !view.articles.is_empty() {
 		out.push_str("<kb_articles>\n");
 		for article in view.articles {
@@ -649,7 +702,8 @@ fn current(view: &TurnView<'_>) -> String {
 	}
 	let incidents = view.incidents.map(plain).unwrap_or_default();
 	let _ = write!(out, "<active_incidents>{incidents}</active_incidents>");
-	if flag(ticket, "asked_for_person") {
+	let whisper_only = flag(ticket, "whisper_only");
+	if flag(ticket, "asked_for_person") && !whisper_only {
 		let _ = write!(
 			out,
 			"\n<asked_for_person>\n{}\n</asked_for_person>",
@@ -658,6 +712,7 @@ fn current(view: &TurnView<'_>) -> String {
 	}
 	if let Some(replies) = ticket.get("reply_check_in").and_then(Value::as_u64)
 		&& !flag(ticket, "filing_only")
+		&& !whisper_only
 	{
 		let _ = write!(
 			out,
@@ -672,6 +727,13 @@ fn current(view: &TurnView<'_>) -> String {
 			out,
 			"\n<filing_only>\n{}\n</filing_only>",
 			FILING.trim_end()
+		);
+	}
+	if whisper_only {
+		let _ = write!(
+			out,
+			"\n<whisper_only>\n{}\n</whisper_only>",
+			WHISPER.trim_end()
 		);
 	}
 	out
@@ -801,5 +863,34 @@ mod tests {
 		assert!(!asked.contains("filing_only"));
 		let filing = shown(json!({ "filing_only": true }));
 		assert!(filing.contains("<filing_only>\nStaff have this ticket"));
+	}
+
+	#[test]
+	fn a_whisper_turn_marks_the_whispers_it_answers() {
+		let ticket = json!({
+			"whisper_only": true,
+			"asked_for_person": true,
+			"whispers": [
+				{ "id": 1, "content": "older" },
+				{ "id": 2, "content": "newer" }
+			],
+			"whispers_to_answer": [2],
+			"whisper_answers": [{ "content": "it was ours" }]
+		});
+		let shown = turn_message(&TurnView {
+			ticket: &ticket,
+			history: None,
+			incidents: None,
+			digests: &[],
+			articles: &[],
+			model: Model::Sonnet,
+			opus_on: false,
+		})
+		.current;
+		assert!(shown.contains("at=\"\">older</whisper>"));
+		assert!(shown.contains("at=\"\" answer=\"yes\">newer</whisper>"));
+		assert!(shown.contains("it was ours"));
+		assert!(shown.contains("<whisper_only>\nStaff have this ticket"));
+		assert!(!shown.contains("<asked_for_person>"));
 	}
 }

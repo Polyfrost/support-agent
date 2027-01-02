@@ -12,22 +12,26 @@ use uuid::Uuid;
 
 use crate::{
 	agent::Agent,
-	backend::{RUN_HEADER, TOKEN_HEADER, TOKEN_HINT},
+	backend::{CallFailure, RUN_HEADER, TOKEN_HEADER, TOKEN_HINT},
 	scheduler::Scheduler,
 };
 
 const IDLE_LIMIT: Duration = Duration::from_secs(90);
 const MAX_BACKOFF: Duration = Duration::from_secs(60);
 const SETTLE: Duration = Duration::from_secs(2);
-const EVENTS: [&str; 7] = [
+const EVENTS: [&str; 8] = [
 	"ticket_created",
 	"message",
 	"whisper",
+	ANSWER_WHISPER,
 	"incident_updated",
 	"solve_check",
 	"audit",
 	"wake",
 ];
+
+/// A staff whisper on a ticket the agent doesn't own.
+pub const ANSWER_WHISPER: &str = "answer_whisper";
 
 fn due_at(ready_at: Option<&Value>) -> Instant {
 	let now = Instant::now();
@@ -45,7 +49,7 @@ fn due_at(ready_at: Option<&Value>) -> Instant {
 
 fn wake_of(kind: Option<&str>, data: &Value, key: &str) -> Option<String> {
 	match kind {
-		Some("audit") => Some("audit".to_owned()),
+		Some(kind @ ("audit" | ANSWER_WHISPER)) => Some(kind.to_owned()),
 		Some("wake") => data.get(key).and_then(Value::as_str).map(str::to_owned),
 		_ => None,
 	}
@@ -57,19 +61,37 @@ fn ticket_of(data: &Value) -> Option<Uuid> {
 		.and_then(|id| Uuid::parse_str(id).ok())
 }
 
+async fn work(agent: &Agent) -> Result<Vec<Value>, CallFailure> {
+	let work = agent
+		.backend
+		.call("support_agent_work", json!({ "whispers": true }))
+		.await?;
+	Ok(work.as_array().cloned().unwrap_or_default())
+}
+
+/// Why the ticket waits for the agent, one reason per kind of work.
+pub async fn waiting_for(
+	agent: &Agent,
+	ticket_id: Uuid,
+) -> Result<Vec<String>, CallFailure> {
+	Ok(work(agent)
+		.await?
+		.iter()
+		.filter(|item| ticket_of(item) == Some(ticket_id))
+		.filter_map(|item| item.get("reason").and_then(Value::as_str))
+		.map(str::to_owned)
+		.collect())
+}
+
 pub async fn still_waiting(agent: &Agent, ticket_id: Uuid) -> bool {
-	match agent.backend.call("support_agent_work", json!({})).await {
-		Ok(work) => work.as_array().is_some_and(|items| {
-			items.iter().any(|item| ticket_of(item) == Some(ticket_id))
-		}),
-		Err(_) => true,
-	}
+	waiting_for(agent, ticket_id)
+		.await
+		.map_or(true, |reasons| !reasons.is_empty())
 }
 
 pub async fn catch_up(agent: &Agent, scheduler: &Scheduler) {
-	match agent.backend.call("support_agent_work", json!({})).await {
-		Ok(work) => {
-			let items = work.as_array().cloned().unwrap_or_default();
+	match work(agent).await {
+		Ok(items) => {
 			let mut picked = 0;
 			for item in &items {
 				let Some(ticket_id) = ticket_of(item) else {
