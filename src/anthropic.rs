@@ -356,6 +356,7 @@ impl Anthropic {
 			.get(key_ref)
 			.ok_or_else(|| CallError::UnknownKey(key_ref.to_owned()))?;
 		if let Some(fake) = &self.fake {
+			tokio::task::yield_now().await;
 			let message = fake.create(body)?;
 			if let Some(on_step) = on_step {
 				stream::replay(&message, on_step);

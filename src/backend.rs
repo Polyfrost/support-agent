@@ -392,27 +392,36 @@ impl Backend {
 	}
 
 	/// One try on the open session. It never reconnects, so a lost call can't
-	/// disturb the turn's own calls.
-	pub async fn send_once(&self, name: &str, arguments: Value) {
+	/// disturb the turn's own calls. Only a refusal from the tool is an error.
+	pub async fn send_once(&self, name: &str, arguments: Value) -> Result<(), ToolError> {
 		if let Some(stub) = &self.stub {
-			if stub.tools().contains(name) {
-				let _ = stub.call(name, arguments);
+			if stub.tools().contains(name)
+				&& let Err(CallFailure::Tool(error)) = stub.call(name, arguments)
+			{
+				return Err(error);
 			}
-			return;
+			return Ok(());
 		}
 		let peer = match self.session.lock().await.as_ref() {
 			Some(session) if session.tools.contains(name) => {
 				session.service.peer().clone()
 			}
-			_ => return,
+			_ => return Ok(()),
 		};
 		if let Value::Object(arguments) = arguments {
 			let params =
 				CallToolRequestParams::new(name.to_owned()).with_arguments(arguments);
-			if let Err(error) = peer.call_tool(params).await {
-				tracing::debug!(tool = name, %error, "a one-off call failed");
+			match peer.call_tool(params).await {
+				Ok(result) if result.is_error == Some(true) => {
+					return Err(tool_error(text_of(&result)));
+				}
+				Ok(_) => {}
+				Err(error) => {
+					tracing::debug!(tool = name, %error, "a one-off call failed");
+				}
 			}
 		}
+		Ok(())
 	}
 
 	pub async fn close(&self) {
